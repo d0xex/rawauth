@@ -14,7 +14,7 @@
 
 ## Требования
 
-- Linux с systemd (для `systemctl`).
+- Linux; `systemctl` или `service` используется для остановки NetworkManager/wpa_supplicant во время capture; если нет ни того, ни другого, capture продолжается с предупреждением.
 - Права root, запуск через `sudo`.
 - Wi-Fi адаптер с monitor mode, injection и active monitor.
 - Утилиты: `nmcli`, `iw`, `lspci`, `lsusb`, `hcxdumptool`, `hcxpcapngtool`.
@@ -92,6 +92,8 @@ sudo rawauth capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 
 Случайный MAC интерфейса на время захвата с восстановлением после: `--random-mac`.
 
+Использовать кэшированный канал nmcli, когда `--channel` не задан: `--use-cached-channel`.
+
 ### convert
 
 ```bash
@@ -113,7 +115,7 @@ hashcat -m 22000 capture.hc22000 /path/to/wordlist.txt
 ## Ограничения
 
 - `scan` требует NetworkManager; при недоступном `nmcli` используется fallback на `iw scan`.
-- `capture` останавливает службы через `systemctl`; без systemd службы автоматически не останавливаются.
+- `capture` останавливает службы через `systemctl`, с fallback на `service`; если нет ни того, ни другого, службы автоматически не останавливаются.
 - На время `capture` останавливаются активные `NetworkManager` и `wpa_supplicant`.
 - Если сеть удерживает `iwd` / `connman` / `dhcpcd`, `hcxdumptool` может упасть с `interface busy`. `iwd` и `connman` скрипт проверяет и предупреждает, но не останавливает; `dhcpcd` не проверяется.
 - `convert` не перезаписывает существующий выходной файл.

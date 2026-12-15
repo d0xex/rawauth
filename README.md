@@ -14,7 +14,7 @@ For architecture, capture flow and failure modes see [HOW_IT_WORKS.md](HOW_IT_WO
 
 ## Requirements
 
-- Linux with systemd (for `systemctl`).
+- Linux; `systemctl` or `service` is used to stop NetworkManager/wpa_supplicant during capture; capture continues with a warning if neither is present.
 - Root privileges, run via `sudo`.
 - Wi-Fi adapter with monitor mode, injection and active monitor support.
 - Utilities: `nmcli`, `iw`, `lspci`, `lsusb`, `hcxdumptool`, `hcxpcapngtool`.
@@ -92,6 +92,8 @@ Check the command without stopping services and without starting capture: `--dry
 
 Randomize the interface MAC for the capture and restore it afterwards: `--random-mac`.
 
+Use the cached nmcli channel when `--channel` is omitted: `--use-cached-channel`.
+
 ### convert
 
 ```bash
@@ -113,7 +115,7 @@ The wordlist is not included in this repository. Use the Kali wordlists (`/usr/s
 ## Limitations
 
 - `scan` requires NetworkManager; falls back to `iw scan` if `nmcli` is unavailable.
-- `capture` stops services via `systemctl`; without systemd services are not stopped automatically.
+- `capture` stops services via `systemctl`, falling back to `service`; if neither is available, services are not stopped automatically.
 - Active `NetworkManager` and `wpa_supplicant` are stopped during `capture`.
 - If the network is held by `iwd` / `connman` / `dhcpcd`, `hcxdumptool` may fail with `interface busy`. `iwd` and `connman` are checked and warned about but not stopped; `dhcpcd` is not checked.
 - `convert` does not overwrite an existing output file.

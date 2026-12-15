@@ -140,7 +140,8 @@ nl80211 commands through their own control paths. During a capture they can:
 order is: `systemctl is-active`, then `systemctl stop`; if that fails and
 `service` exists, `service <name> stop`; if neither tool exists, the stop is
 skipped with a warning. Started services are recorded and restarted in reverse
-order in `finally`. `systemd` is needed only for this stop/start behavior.
+order in `finally`. `systemctl` (systemd) is used when present; `service` is
+used as a fallback; if neither is available, services are not stopped.
 
 Preflight checks run before services are touched:
 

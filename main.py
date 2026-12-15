@@ -7,8 +7,9 @@ Use only on your own networks or on networks for which you have written
 permission from the owner. Capturing a WPA handshake/PMKID without
 permission may violate the law. The author is not responsible for misuse.
 
-systemd is needed only for capture; NetworkManager and wpa_supplicant are
-stopped if active. hcxdumptool must support --filterlist_ap (6.3.x) or
+systemctl or service is used to stop NetworkManager and wpa_supplicant during
+capture; if neither is available, capture continues with a warning. hcxdumptool
+must support --filterlist_ap (6.3.x) or
 --bpfc/--bpf (7+); hcxpcapngtool comes from hcxtools.
 
 Run with sudo, for example:
@@ -459,7 +460,7 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
 
 
 def scan_networks(rescan: bool = True) -> List[Network]:
-    """Scan via nmcli and return networks sorted by descending signal."""
+    """Scan via nmcli, falling back to iw scan, and return networks sorted by signal."""
     cmd = [
         "nmcli",
         "-t",
@@ -485,6 +486,10 @@ def scan_networks(rescan: bool = True) -> List[Network]:
         iw_iface = interfaces[0]["iface"] if interfaces else None
         if iw_iface is not None:
             log_info(f"nmcli unavailable; using iw scan on {iw_iface}.")
+            if shutil.which("ip") is not None:
+                run_command(
+                    ["ip", "link", "set", "dev", iw_iface, "up"], check=False
+                )
             iw_result = run_command(
                 ["iw", "dev", iw_iface, "scan"], check=False
             )
@@ -952,11 +957,16 @@ def cmd_capture(args: argparse.Namespace) -> int:
     6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
     Channels on 7+ need a band suffix (6a/36b).
     """
-    if shutil.which("systemctl") is None:
+    if shutil.which("systemctl") is None and shutil.which("service") is None:
         log_warn(
-            "systemctl not found; automatic stop/start of NetworkManager/"
-            "wpa_supplicant is skipped. If hcxdumptool fails with "
-            "'interface busy', stop the network manager manually."
+            "Neither systemctl nor service found; automatic stop/start of "
+            "NetworkManager/wpa_supplicant is skipped. If hcxdumptool fails "
+            "with 'interface busy', stop the network manager manually."
+        )
+    elif shutil.which("systemctl") is None:
+        log_info(
+            "systemctl not found; will use service fallback for "
+            "NetworkManager/wpa_supplicant."
         )
 
     iface = pick_interface(args.interface)
@@ -1089,13 +1099,24 @@ def cmd_capture(args: argparse.Namespace) -> int:
                         ["ip", "link", "set", "dev", iface, "down"],
                         check=False,
                     )
-                    run_command(
+                    address_result = run_command(
                         ["ip", "link", "set", "dev", iface, "address",
                          random_mac],
                         check=False,
                     )
-                    mac_changed = True
-                    log_info(f"Changed MAC of {iface} to {random_mac}.")
+                    if address_result.returncode == 0:
+                        mac_changed = True
+                        log_info(f"Changed MAC of {iface} to {random_mac}.")
+                    else:
+                        details = (
+                            address_result.stderr
+                            or address_result.stdout
+                            or ""
+                        ).strip()
+                        log_warn(
+                            f"Failed to change MAC of {iface}: "
+                            f"{details or 'unknown error'}"
+                        )
                 else:
                     log_warn(
                         f"Could not read MAC of {iface}; --random-mac skipped"
@@ -1477,8 +1498,8 @@ def build_parser() -> argparse.ArgumentParser:
     capture_parser.add_argument(
         "--channel", "-c", type=int, metavar="N",
         help="channel (the 6a/36b band for hcxdumptool 7+ is added "
-             "automatically; if not set - taken from the nmcli cache "
-             "or all channels are scanned)"
+             "automatically; if not set and --use-cached-channel is given - "
+             "taken from the nmcli cache; otherwise all channels are scanned)"
     )
     capture_parser.add_argument(
         "--output", "-o", metavar="FILE", default="capture.pcapng",
