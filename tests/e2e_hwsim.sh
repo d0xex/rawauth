@@ -13,7 +13,7 @@ warn() { printf "[!] %s\n" "$*" >&2; }
 fail() { printf "[-] %s\n" "$*" >&2; }
 
 if [[ "$(id -u)" -ne 0 ]]; then
-    fail "Запустите через sudo: sudo $0"
+    fail "Run via sudo: sudo $0"
     exit 1
 fi
 
@@ -34,7 +34,7 @@ fi
 
 for tool in iw nmcli systemctl modprobe hostapd wpa_supplicant; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-        fail "Не найдена утилита: $tool"
+        fail "Utility not found: $tool"
         exit 1
     fi
 done
@@ -44,7 +44,7 @@ if command -v rawauth >/dev/null 2>&1; then
 elif [[ -f ./main.py ]]; then
     RAWAUTH="python3 ./main.py"
 else
-    fail "rawauth не найден и ./main.py отсутствует"
+    fail "rawauth not found and ./main.py is missing"
     exit 1
 fi
 
@@ -53,7 +53,7 @@ WORKDIR=$(mktemp -d /tmp/rawauth-e2e.XXXXXX)
 cleanup() {
     local code=$?
     trap - EXIT INT TERM
-    say "Очистка..."
+    say "Cleaning up..."
     for pid in "$CAP_PID" "$CLI_PID" "$AP_PID"; do
         [[ -n "$pid" ]] && kill -TERM "$pid" 2>/dev/null || true
     done
@@ -74,26 +74,26 @@ cleanup() {
             fi
         done
         if [[ "$has_artifacts" -eq 1 ]]; then
-            warn "Артефакты сохранены: $WORKDIR"
+            warn "Artifacts kept: $WORKDIR"
         else
             rm -rf "$WORKDIR"
-            say "Артефактов нет, удаляю $WORKDIR"
+            say "No artifacts, removing $WORKDIR"
         fi
     else
         rm -rf "$WORKDIR"
-        ok "Очищено"
+        ok "Cleaned up"
     fi
-    warn "Лог: $LOG"
+    warn "Log: $LOG"
     exit "$code"
 }
 trap cleanup EXIT INT TERM
 
-say "Шаг 1/6: загрузка mac80211_hwsim radios=3"
+say "Step 1/6: loading mac80211_hwsim radios=3"
 BEFORE=$(iw dev 2>&1 | awk '/Interface/{print $2}' | sort)
 if lsmod 2>/dev/null | grep -q '^mac80211_hwsim'; then
-    say "mac80211_hwsim уже загружен, выгружаю..."
+    say "mac80211_hwsim already loaded, unloading..."
     if ! modprobe -r mac80211_hwsim 2>&1; then
-        warn "modprobe -r failed (модуль занят?)"
+        warn "modprobe -r failed (module busy?)"
     fi
 fi
 sleep 0.5
@@ -111,15 +111,15 @@ for _ in $(seq 1 20); do
     sleep 0.5
 done
 if [[ "${#HWSIM[@]}" -lt 3 ]]; then
-    fail "Ожидалось >=3 интерфейсов hwsim, найдено: ${#HWSIM[@]}"
-    warn "диагностика:"
+    fail "Expected >=3 hwsim interfaces, found: ${#HWSIM[@]}"
+    warn "diagnostics:"
     { echo "--- BEFORE ---"; printf '%s\n' "$BEFORE"; } | sed 's/^/  | /' || true
     { echo "--- AFTER ---";  printf '%s\n' "$AFTER";  } | sed 's/^/  | /' || true
     { lsmod 2>/dev/null | grep mac80211_hwsim || echo "mac80211_hwsim not loaded"; } | sed 's/^/  | /' || true
     { cat /sys/module/mac80211_hwsim/parameters/radios 2>/dev/null || echo "radios param: n/a"; } | sed 's/^/  | /' || true
     { echo "--- iw dev ---"; iw dev 2>&1 || echo "(iw dev failed)"; } | sed 's/^/  | /' || true
     { echo "--- dmesg tail ---"; dmesg 2>/dev/null | tail -20 || echo "(dmesg failed)"; } | sed 's/^/  | /' || true
-    warn "Полный лог: $LOG"
+    warn "Full log: $LOG"
     exit 1
 fi
 AP_IF="${HWSIM[0]}"
@@ -131,7 +131,7 @@ for i in "$AP_IF" "$CLI_IF" "$MON_IF"; do
     nmcli device set "$i" managed no 2>/dev/null || true
 done
 
-say "Шаг 2/6: запуск hostapd на $AP_IF (канал $CHANNEL)"
+say "Step 2/6: starting hostapd on $AP_IF (channel $CHANNEL)"
 cat > "$WORKDIR/hostapd.conf" <<EOF
 interface=$AP_IF
 driver=nl80211
@@ -150,13 +150,13 @@ hostapd "$WORKDIR/hostapd.conf" > "$WORKDIR/hostapd.log" 2>&1 &
 AP_PID=$!
 sleep 2
 if ! iw dev "$AP_IF" info 2>/dev/null | grep -q "type AP"; then
-    fail "AP не поднялась; tail hostapd.log:"
+    fail "AP did not start; tail hostapd.log:"
     tail -20 "$WORKDIR/hostapd.log" >&2 || true
     exit 1
 fi
-ok "AP поднята"
+ok "AP is up"
 
-say "Шаг 3/6: запуск capture на $MON_IF"
+say "Step 3/6: starting capture on $MON_IF"
 $RAWAUTH capture -i "$MON_IF" -c "$CHANNEL" -o "$WORKDIR/test.pcapng" -d "$DURATION" > "$WORKDIR/capture.log" 2>&1 &
 CAP_PID=$!
 for _ in $(seq 1 60); do
@@ -165,7 +165,7 @@ for _ in $(seq 1 60); do
     sleep 0.5
 done
 
-say "Шаг 4/6: запуск wpa_supplicant на $CLI_IF"
+say "Step 4/6: starting wpa_supplicant on $CLI_IF"
 mkdir -p "$WORKDIR/wpa_ctrl"
 cat > "$WORKDIR/wpa.conf" <<EOF
 ctrl_interface=$WORKDIR/wpa_ctrl
@@ -180,33 +180,33 @@ wpa_supplicant -i "$CLI_IF" -c "$WORKDIR/wpa.conf" -D nl80211 > "$WORKDIR/wpa.lo
 CLI_PID=$!
 sleep 3
 
-say "Ожидание завершения capture..."
+say "Waiting for capture to finish..."
 wait "$CAP_PID" || true
 CAP_PID=""
 
-say "Шаг 5/6: конвертация и проверка"
+say "Step 5/6: conversion and verification"
 if [[ ! -s "$WORKDIR/test.pcapng" ]]; then
-    fail "test.pcapng отсутствует или пуст; tail capture.log:"
+    fail "test.pcapng missing or empty; tail capture.log:"
     tail -20 "$WORKDIR/capture.log" >&2 || true
     exit 1
 fi
 $RAWAUTH convert -i "$WORKDIR/test.pcapng" -o "$WORKDIR/test.hc22000" > "$WORKDIR/convert.log" 2>&1 || true
 cat "$WORKDIR/convert.log"
 if [[ ! -s "$WORKDIR/test.hc22000" ]]; then
-    fail "test.hc22000 не создан или пуст"
+    fail "test.hc22000 not created or empty"
     exit 1
 fi
 PMKID=$(grep -c '^WPA\*01\*' "$WORKDIR/test.hc22000" 2>/dev/null || true)
 EAPOL=$(grep -c '^WPA\*02\*' "$WORKDIR/test.hc22000" 2>/dev/null || true)
 TOTAL=$((PMKID + EAPOL))
 if [[ "$TOTAL" -gt 0 ]]; then
-    ok "Хеши найдены: total=$TOTAL PMKID=$PMKID EAPOL=$EAPOL"
-    say "Шаг 6/6: успех"
+    ok "Hashes found: total=$TOTAL PMKID=$PMKID EAPOL=$EAPOL"
+    say "Step 6/6: success"
     exit 0
 else
-    fail "Строк WPA* нет (PMKID=$PMKID EAPOL=$EAPOL)"
+    fail "No WPA* lines (PMKID=$PMKID EAPOL=$EAPOL)"
     if command -v tcpdump >/dev/null 2>&1; then
-        say "Проверка EAPOL в дампе:"
+        say "Checking EAPOL in the dump:"
         tcpdump -r "$WORKDIR/test.pcapng" -nn 'eapol' 2>/dev/null | head -5 >&2 || true
     fi
     exit 1

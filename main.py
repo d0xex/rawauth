@@ -4,29 +4,28 @@
 Wi-Fi security audit CLI for Linux.
 
 ===========================================================================
-  ВНИМАНИЕ / WARNING
-  Используйте этот инструмент ТОЛЬКО на собственных сетях или на сетях,
-  на аудит которых у вас есть ПИСЬМЕННОЕ разрешение владельца. Захват
-  WPA handshake / PMKID без разрешения может нарушать законодательство
-  вашей страны. Автор кода не несёт ответственности за неправомерное
-  использование.
+  WARNING
+  Use this tool ONLY on your own networks or on networks for which you
+  have WRITTEN permission from the owner. Capturing a WPA handshake /
+  PMKID without permission may violate the laws of your country. The
+  author is not responsible for any misuse.
 ===========================================================================
 
-Инструмент является обёрткой над системными утилитами:
-  * nmcli / iw          — интерфейсы, сканирование эфира, IP-адреса;
-  * lspci / lsusb       — определение модели Wi-Fi адаптера;
-  * hcxdumptool         — захват WPA handshake / PMKID (pcapng);
-  * hcxpcapngtool       — конвертация pcapng в hashcat 22000.
+The tool is a wrapper around system utilities:
+  * nmcli / iw          - interfaces, air scanning, IP addresses;
+  * lspci / lsusb       - Wi-Fi adapter model detection;
+  * hcxdumptool         - WPA handshake / PMKID capture (pcapng);
+  * hcxpcapngtool       - pcapng to hashcat 22000 conversion.
 
-Подразумеваются:
-  * hcxdumptool >= 6.3.0: поддерживаются обе ветки синтаксиса —
-    6.3.x (--filterlist_ap/--filtermode) и 7.x/8.x (--bpfc/--bpf,
-    канал с суффиксом диапазона 6a/36b); версия определяется кодом;
+Assumes:
+  * hcxdumptool >= 6.3.0: both syntax branches are supported -
+    6.3.x (--filterlist_ap/--filtermode) and 7.x/8.x (--bpfc/--bpf,
+    channel with a band suffix 6a/36b); the version is detected by code;
   * hcxtools   >= 6.3.0 (hcxpcapngtool);
-  * NetworkManager + systemd (для временной остановки служб на время
-    захвата).
+  * NetworkManager + systemd (to temporarily stop services during
+    capture).
 
-Запуск только от root (или через sudo):
+Run as root only (or via sudo):
     sudo python3 main.py info
     sudo python3 main.py scan
     sudo python3 main.py ip
@@ -34,7 +33,7 @@ Wi-Fi security audit CLI for Linux.
         --channel 6 --output capture.pcapng --duration 60
     sudo python3 main.py convert --input capture.pcapng --output capture.hc22000
 
-Только стандартная библиотека Python 3.8+.
+Standard library only, Python 3.8+.
 """
 
 from __future__ import annotations
@@ -53,11 +52,11 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
-# Константы
+# Constants
 # ---------------------------------------------------------------------------
 
-# Утилиты, наличие которых проверяется при каждом запуске (требование ТЗ).
-# Формат: (имя команды, имя пакета для подсказки).
+# Utilities checked on every run (spec requirement).
+# Format: (command name, package name for the hint).
 REQUIRED_TOOLS: Tuple[Tuple[str, str], ...] = (
     ("nmcli", "network-manager (Debian/Ubuntu) / NetworkManager (Fedora/RHEL)"),
     ("iw", "iw"),
@@ -78,40 +77,40 @@ DEFAULT_ROUTE_GW_RE = re.compile(r"\bdefault\s+via\s+(\S+)")
 SERVICE_NETWORK_MANAGER = "NetworkManager"
 SERVICE_WPA_SUPPLICANT = "wpa_supplicant"
 
-# Тип для описания одной сети, полученной при сканировании.
+# Type describing a single network obtained during scanning.
 Network = Dict[str, object]
 
 # ---------------------------------------------------------------------------
-# Логирование и ошибки
+# Logging and errors
 # ---------------------------------------------------------------------------
 
 
 class AuditError(Exception):
-    """Ошибка выполнения аудита, которую нужно показать пользователю."""
+    """Audit execution error to show to the user."""
 
 
 def log_info(message: str) -> None:
-    """Вывести информационное сообщение с префиксом [*]."""
+    """Print an informational message with the [*] prefix."""
     print(f"[*] {message}", flush=True)
 
 
 def log_ok(message: str) -> None:
-    """Вывести сообщение об успехе с префиксом [+]."""
+    """Print a success message with the [+] prefix."""
     print(f"[+] {message}", flush=True)
 
 
 def log_warn(message: str) -> None:
-    """Вывести предупреждение с префиксом [!] в stderr."""
+    """Print a warning with the [!] prefix to stderr."""
     print(f"[!] {message}", file=sys.stderr, flush=True)
 
 
 def log_error(message: str) -> None:
-    """Вывести сообщение об ошибке с префиксом [-] в stderr."""
+    """Print an error message with the [-] prefix to stderr."""
     print(f"[-] {message}", file=sys.stderr, flush=True)
 
 
 def cli_invocation() -> str:
-    """Команда для подсказок: rawauth при установке, иначе python3 main.py."""
+    """Command for hints: rawauth when installed, otherwise python3 main.py."""
     name = Path(sys.argv[0]).name
     if name == "rawauth":
         return "rawauth"
@@ -119,7 +118,7 @@ def cli_invocation() -> str:
 
 
 # ---------------------------------------------------------------------------
-# Обёртка над subprocess
+# subprocess wrapper
 # ---------------------------------------------------------------------------
 
 
@@ -129,13 +128,13 @@ def run_command(
     timeout: Optional[int] = None,
 ) -> subprocess.CompletedProcess:
     """
-    Запустить внешнюю команду без shell и вернуть CompletedProcess.
+    Run an external command without a shell and return CompletedProcess.
 
-    :param cmd: список аргументов команды (shell=True не используется).
-    :param check: если True — при ненулевом returncode возбуждается AuditError.
-    :param timeout: таймаут в секундах (None — без таймаута).
-    :raises AuditError: если команда не найдена, завершилась ошибкой или
-        не уложилась в таймаут.
+    :param cmd: list of command arguments (shell=True is not used).
+    :param check: if True, a non-zero returncode raises AuditError.
+    :param timeout: timeout in seconds (None - no timeout).
+    :raises AuditError: if the command is not found, fails, or misses
+        the timeout.
     """
     printable = " ".join(cmd)
     try:
@@ -147,13 +146,13 @@ def run_command(
             timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise AuditError(f"Команда не найдена: {cmd[0]}") from exc
+        raise AuditError(f"Command not found: {cmd[0]}") from exc
     except subprocess.TimeoutExpired as exc:
-        raise AuditError(f"Истёк таймаут ({timeout} c): {printable}") from exc
+        raise AuditError(f"Timeout expired ({timeout} s): {printable}") from exc
 
     if check and result.returncode != 0:
         details = (result.stderr or result.stdout or "").strip()
-        message = f"Команда завершилась с кодом {result.returncode}: {printable}"
+        message = f"Command exited with code {result.returncode}: {printable}"
         if details:
             message += f"\n    {details}"
         raise AuditError(message)
@@ -161,46 +160,46 @@ def run_command(
 
 
 def require_root() -> None:
-    """Проверить, что процесс запущен с правами root."""
+    """Check that the process is running with root privileges."""
     if os.geteuid() != 0:
         raise AuditError(
-            "Требуются права root. Запустите через sudo, например:\n"
+            "Root privileges required. Run via sudo, for example:\n"
             "    sudo python3 main.py info"
         )
 
 
 def check_prerequisites() -> None:
-    """Проверить наличие всех обязательных утилит через shutil.which."""
+    """Check that all required utilities are present via shutil.which."""
     missing: List[Tuple[str, str]] = []
     for tool, package in REQUIRED_TOOLS:
         if shutil.which(tool) is None:
             missing.append((tool, package))
 
     if missing:
-        log_error("Не найдены обязательные утилиты:")
+        log_error("Required utilities not found:")
         for tool, package in missing:
-            print(f"      - {tool:<16} (пакет: {package})", file=sys.stderr)
-        raise AuditError("Установите отсутствующие утилиты и повторите запуск.")
+            print(f"      - {tool:<16} (package: {package})", file=sys.stderr)
+        raise AuditError("Install the missing utilities and try again.")
 
-    log_ok("Все обязательные утилиты найдены: "
+    log_ok("All required utilities found: "
            + ", ".join(tool for tool, _ in REQUIRED_TOOLS))
 
 
 # ---------------------------------------------------------------------------
-# Парсинг nmcli
+# nmcli parsing
 # ---------------------------------------------------------------------------
 
 
 def split_nmcli_line(line: str) -> List[str]:
     """
-    Разбить строку terse-вывода nmcli по двоеточиям с учётом экранирования.
+    Split a line of nmcli terse output by colons, respecting escaping.
 
-    nmcli в режиме -t экранирует ':' и '\\' обратным слэшем. Например,
-    BSSID выводится как ``AA\\:BB\\:CC\\:DD\\:EE\\:FF``. Функция корректно
-    снимает экранирование и не разрезает такие поля.
+    nmcli in -t mode escapes ':' and '\\' with a backslash. For example,
+    BSSID is printed as ``AA\\:BB\\:CC\\:DD\\:EE\\:FF``. The function
+    correctly removes escaping and does not split such fields.
 
-    :param line: одна строка вывода ``nmcli -t``.
-    :return: список полей без экранирующих обратных слэшей.
+    :param line: one line of ``nmcli -t`` output.
+    :return: list of fields without escaping backslashes.
     """
     fields: List[str] = []
     buffer: List[str] = []
@@ -218,7 +217,7 @@ def split_nmcli_line(line: str) -> List[str]:
         else:
             buffer.append(char)
 
-    # Одиночный trailing backslash не должен «съесть» конец строки.
+    # A single trailing backslash must not "eat" the end of the line.
     if escaped:
         buffer.append("\\")
 
@@ -228,11 +227,11 @@ def split_nmcli_line(line: str) -> List[str]:
 
 def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
     """
-    Получить состояния устройств из NetworkManager.
+    Get device states from NetworkManager.
 
-    :return: словарь ``device -> {"type": ..., "state": ..., "connection": ...}``.
-        Если nmcli недоступен или завершился ошибкой, возвращается пустой
-        словарь (причина логируется).
+    :return: ``device -> {"type": ..., "state": ..., "connection": ...}`` dict.
+        If nmcli is unavailable or fails, an empty dict is returned (the
+        reason is logged).
     """
     result = run_command(
         ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
@@ -241,8 +240,8 @@ def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
     states: Dict[str, Dict[str, str]] = {}
     if result.returncode != 0:
         log_warn(
-            "nmcli не смог получить состояние устройств: "
-            + ((result.stderr or result.stdout).strip() or "неизвестная ошибка")
+            "nmcli failed to get device states: "
+            + ((result.stderr or result.stdout).strip() or "unknown error")
         )
         return states
 
@@ -261,16 +260,16 @@ def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
 
 
 # ---------------------------------------------------------------------------
-# Wi-Fi интерфейсы
+# Wi-Fi interfaces
 # ---------------------------------------------------------------------------
 
 
 def parse_iw_dev(output: str) -> List[Dict[str, str]]:
     """
-    Разобрать вывод ``iw dev``.
+    Parse ``iw dev`` output.
 
-    :param output: stdout команды ``iw dev``.
-    :return: список словарей с ключами iface, type, mac, channel.
+    :param output: stdout of the ``iw dev`` command.
+    :return: list of dicts with iface, type, mac, channel keys.
     """
     interfaces: List[Dict[str, str]] = []
     current: Optional[Dict[str, str]] = None
@@ -310,19 +309,19 @@ def parse_iw_dev(output: str) -> List[Dict[str, str]]:
 
 
 def is_wireless_interface(iface: str) -> bool:
-    """Проверить по sysfs, является ли интерфейс беспроводным."""
+    """Check via sysfs whether the interface is wireless."""
     base = Path("/sys/class/net") / iface
     return (base / "wireless").exists() or (base / "phy80211").exists()
 
 
 def get_wifi_interfaces() -> List[Dict[str, str]]:
     """
-    Получить список Wi-Fi интерфейсов.
+    Get the list of Wi-Fi interfaces.
 
-    Основной источник — ``iw dev``; при неудаче используется sysfs
-    (``/sys/class/net/*/wireless`` или ``phy80211``), затем nmcli.
+    The primary source is ``iw dev``; on failure sysfs is used
+    (``/sys/class/net/*/wireless`` or ``phy80211``), then nmcli.
 
-    :return: список словарей с ключами iface, type, mac, channel.
+    :return: list of dicts with iface, type, mac, channel keys.
     """
     result = run_command(["iw", "dev"], check=False)
     if result.returncode == 0:
@@ -330,7 +329,7 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
         if interfaces:
             return interfaces
 
-    log_warn("iw dev не вернул интерфейсы, пробую sysfs...")
+    log_warn("iw dev returned no interfaces, trying sysfs...")
     interfaces = []
     net_dir = Path("/sys/class/net")
     if net_dir.is_dir():
@@ -352,7 +351,7 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
     if interfaces:
         return interfaces
 
-    log_warn("Не удалось определить интерфейсы через sysfs, пробую nmcli...")
+    log_warn("Could not detect interfaces via sysfs, trying nmcli...")
     result = run_command(
         ["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"], check=False
     )
@@ -368,32 +367,32 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
 
 def pick_interface(preferred: Optional[str]) -> str:
     """
-    Выбрать Wi-Fi интерфейс: указанный пользователем или первый найденный.
+    Pick a Wi-Fi interface: user-specified or the first found.
 
-    :param preferred: имя интерфейса из аргументов (может быть None).
-    :raises AuditError: если интерфейс не существует или не найден ни один
-        беспроводной интерфейс.
+    :param preferred: interface name from arguments (may be None).
+    :raises AuditError: if the interface does not exist or no wireless
+        interface is found.
     """
     if preferred:
         if not (Path("/sys/class/net") / preferred).exists():
-            raise AuditError(f"Интерфейс не найден: {preferred}")
+            raise AuditError(f"Interface not found: {preferred}")
         if not is_wireless_interface(preferred):
-            log_warn(f"{preferred} не выглядит как Wi-Fi интерфейс, продолжаю.")
+            log_warn(f"{preferred} does not look like a Wi-Fi interface, continuing.")
         return preferred
 
     interfaces = get_wifi_interfaces()
     if not interfaces:
         raise AuditError(
-            "Wi-Fi интерфейсы не найдены. Подключите адаптер и проверьте драйвер "
+            "Wi-Fi interfaces not found. Connect an adapter and check the driver "
             "(iw dev, nmcli device status)."
         )
     chosen = interfaces[0]["iface"]
-    log_info(f"Интерфейс не указан, выбран автоматически: {chosen}")
+    log_info(f"Interface not specified, selected automatically: {chosen}")
     return chosen
 
 
 def get_default_route_interface() -> Optional[str]:
-    """Вернуть интерфейс маршрута по умолчанию (если доступна утилита ip)."""
+    """Return the default route interface (if the ip utility is available)."""
     if shutil.which("ip") is None:
         return None
     result = run_command(["ip", "-4", "route", "show", "default"], check=False)
@@ -404,12 +403,12 @@ def get_default_route_interface() -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Определение модели адаптера
+# Adapter model detection
 # ---------------------------------------------------------------------------
 
 
 def read_sysfs_text(path: Path) -> str:
-    """Прочитать небольшой sysfs-файл, вернуть пустую строку при ошибке."""
+    """Read a small sysfs file, return an empty string on error."""
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -417,31 +416,31 @@ def read_sysfs_text(path: Path) -> str:
 
 
 def _driver_name(device_dir: Path) -> str:
-    """Получить имя драйвера из sysfs-ссылки device/driver."""
+    """Get the driver name from the device/driver sysfs link."""
     driver_link = device_dir / "driver"
     try:
         if driver_link.exists():
             return driver_link.resolve().name
     except OSError:
         pass
-    return "неизвестно"
+    return "unknown"
 
 
 def get_adapter_info(iface: str) -> Dict[str, str]:
     """
-    Определить модель, драйвер и шину Wi-Fi адаптера.
+    Detect the model, driver and bus of the Wi-Fi adapter.
 
-    Для PCI-устройств используется ``lspci -nnk -s <slot>``, для USB —
-    данные sysfs и ``lsusb -s <bus>:<dev>``.
+    For PCI devices ``lspci -nnk -s <slot>`` is used, for USB -
+    sysfs data and ``lsusb -s <bus>:<dev>``.
 
-    :param iface: имя сетевого интерфейса (например, wlan0).
-    :return: словарь с ключами iface, model, driver, bus, ids.
+    :param iface: network interface name (for example, wlan0).
+    :return: dict with iface, model, driver, bus, ids keys.
     """
     info: Dict[str, str] = {
         "iface": iface,
-        "model": "неизвестно",
-        "driver": "неизвестно",
-        "bus": "неизвестно",
+        "model": "unknown",
+        "driver": "unknown",
+        "bus": "unknown",
         "ids": "",
     }
 
@@ -486,8 +485,8 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
         return info
 
     # --- USB ---------------------------------------------------------------
-    # Поднимаемся от каталога интерфейса (1-3:1.0) к каталогу устройства
-    # (1-3), где лежат idVendor / idProduct / busnum / devnum.
+    # Walk up from the interface directory (1-3:1.0) to the device
+    # directory (1-3) containing idVendor / idProduct / busnum / devnum.
     current = device_dir
     usb_device: Optional[Path] = None
     for _ in range(6):
@@ -510,7 +509,7 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
             else "USB"
         )
 
-        # sysfs даёт базовые строки, lsusb — человекочитаемое имя из usb.ids.
+        # sysfs gives basic strings, lsusb gives a human-readable name from usb.ids.
         manufacturer = read_sysfs_text(usb_device / "manufacturer")
         product = read_sysfs_text(usb_device / "product")
         fallback = " ".join(part for part in (manufacturer, product) if part)
@@ -532,25 +531,25 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
                 info["ids"] = match.group(1).lower()
         return info
 
-    # --- Прочее (SDIO, virtio и т.п.) -------------------------------------
+    # --- Other (SDIO, virtio, etc.) -------------------------------------
     if "usb" in device_dir.parts:
-        info["bus"] = "USB (модель не определена)"
+        info["bus"] = "USB (model not detected)"
     return info
 
 
 # ---------------------------------------------------------------------------
-# Сканирование сетей
+# Network scanning
 # ---------------------------------------------------------------------------
 
 
 def scan_networks(rescan: bool = True) -> List[Network]:
     """
-    Просканировать эфир через nmcli и вернуть список сетей.
+    Scan the air via nmcli and return a list of networks.
 
-    :param rescan: запросить свежее сканирование (--rescan yes).
-    :return: список словарей с ключами ssid, bssid, channel, signal,
-        security; отсортирован по убыванию сигнала.
-    :raises AuditError: если nmcli не смог получить список сетей.
+    :param rescan: request a fresh scan (--rescan yes).
+    :return: list of dicts with ssid, bssid, channel, signal,
+        security keys; sorted by descending signal.
+    :raises AuditError: if nmcli could not get the network list.
     """
     cmd = [
         "nmcli",
@@ -567,18 +566,18 @@ def scan_networks(rescan: bool = True) -> List[Network]:
     result = run_command(cmd, check=False)
     if result.returncode != 0 and rescan:
         log_warn(
-            "Не удалось выполнить rescan через nmcli, использую кэш "
-            "NetworkManager."
+            "Failed to rescan via nmcli, using the NetworkManager "
+            "cache."
         )
         result = run_command(cmd[:-2], check=False)
     if result.returncode != 0:
         hint = ""
         stderr_lower = (result.stderr or "").lower()
         if "radio" in stderr_lower or "disabled" in stderr_lower:
-            hint = "\n    Подсказка: включите Wi-Fi командой 'nmcli radio wifi on'."
+            hint = "\n    Hint: enable Wi-Fi with 'nmcli radio wifi on'."
         raise AuditError(
-            "Не удалось получить список сетей через nmcli:\n    "
-            + ((result.stderr or result.stdout).strip() or "неизвестная ошибка")
+            "Failed to get the network list via nmcli:\n    "
+            + ((result.stderr or result.stdout).strip() or "unknown error")
             + hint
         )
 
@@ -588,18 +587,18 @@ def scan_networks(rescan: bool = True) -> List[Network]:
             continue
         parts = split_nmcli_line(line)
         if len(parts) < 5:
-            log_warn(f"Пропускаю неожиданную строку nmcli: {line!r}")
+            log_warn(f"Skipping unexpected nmcli line: {line!r}")
             continue
 
         ssid = parts[0]
         bssid = parts[1].strip()
         channel = parts[2].strip() or "?"
         signal_text = parts[3].strip()
-        # В SECURITY теоретически может встретиться ':' — склеиваем хвост.
+        # SECURITY could theoretically contain ':' - join the tail.
         security = ":".join(parts[4:]).strip()
 
         if not BSSID_RE.match(bssid):
-            log_warn(f"Пропускаю запись с некорректным BSSID: {bssid!r}")
+            log_warn(f"Skipping entry with invalid BSSID: {bssid!r}")
             continue
 
         try:
@@ -622,7 +621,7 @@ def scan_networks(rescan: bool = True) -> List[Network]:
 
 
 def print_network_table(networks: List[Network]) -> None:
-    """Напечатать список сетей в виде аккуратной таблицы."""
+    """Print the list of networks as a neat table."""
     headers = ("SSID", "BSSID", "CH", "SIGNAL", "SECURITY")
     rows: List[Tuple[str, str, str, str, str]] = []
 
@@ -656,13 +655,13 @@ def print_network_table(networks: List[Network]) -> None:
 
 def lookup_bssid_details(bssid: str) -> Tuple[Optional[int], Optional[int]]:
     """
-    Найти канал и частоту точки доступа по BSSID в кэше nmcli.
+    Find the AP channel and frequency by BSSID in the nmcli cache.
 
-    Новое сканирование не запускается: используется уже собранный кэш
-    NetworkManager (поэтому вызывать функцию нужно ДО остановки NM).
+    No new scan is started: the already collected NetworkManager
+    cache is used (so the function must be called BEFORE stopping NM).
 
-    :param bssid: нормализованный MAC в виде AA:BB:CC:DD:EE:FF.
-    :return: (канал, частота в МГц); None для неизвестных значений.
+    :param bssid: normalized MAC in AA:BB:CC:DD:EE:FF form.
+    :return: (channel, frequency in MHz); None for unknown values.
     """
     result = run_command(
         ["nmcli", "-t", "-f", "BSSID,CHAN,FREQ", "device", "wifi", "list"],
@@ -689,19 +688,19 @@ def lookup_bssid_details(bssid: str) -> Tuple[Optional[int], Optional[int]]:
 
 
 # ---------------------------------------------------------------------------
-# IP-адреса интерфейса и шлюза
+# Interface and gateway IP addresses
 # ---------------------------------------------------------------------------
 
 
 def get_ip_info(iface: str) -> Tuple[List[str], str]:
     """
-    Получить IPv4-адреса интерфейса и адрес шлюза.
+    Get the IPv4 addresses of the interface and the gateway address.
 
-    Сначала используется nmcli; если он недоступен/не сконфигурирован —
-    fallback на ``ip addr`` и ``ip route``.
+    nmcli is used first; if it is unavailable/not configured -
+    fallback to ``ip addr`` and ``ip route``.
 
-    :param iface: имя интерфейса.
-    :return: (список адресов вида "192.168.1.5/24", шлюз или "").
+    :param iface: interface name.
+    :return: (list of addresses like "192.168.1.5/24", gateway or "").
     """
     addresses: List[str] = []
     gateway = ""
@@ -742,43 +741,43 @@ def get_ip_info(iface: str) -> Tuple[List[str], str]:
 
 
 # ---------------------------------------------------------------------------
-# Управление службами на время захвата
+# Service management during capture
 # ---------------------------------------------------------------------------
 
 
 def _is_service_active(service: str) -> bool:
-    """Проверить, активна ли systemd-служба."""
+    """Check whether a systemd service is active."""
     result = run_command(["systemctl", "is-active", service], check=False)
     return result.stdout.strip() == "active"
 
 
 def stop_network_services() -> List[str]:
     """
-    Остановить NetworkManager и wpa_supplicant, чтобы освободить адаптер.
+    Stop NetworkManager and wpa_supplicant to free the adapter.
 
-    :return: список служб, которые действительно были остановлены
-        (именно их нужно запустить обратно).
+    :return: list of services that were actually stopped
+        (these are the ones to start back).
     """
     stopped: List[str] = []
 
     for service in (SERVICE_NETWORK_MANAGER, SERVICE_WPA_SUPPLICANT):
         if not _is_service_active(service):
-            log_info(f"Служба {service} не активна — пропускаю остановку.")
+            log_info(f"Service {service} is not active - skipping stop.")
             continue
 
-        log_info(f"Останавливаю {service} ...")
+        log_info(f"Stopping {service} ...")
         result = run_command(["systemctl", "stop", service], check=False)
         if result.returncode != 0:
             details = (result.stderr or result.stdout).strip()
-            log_error(f"Не удалось остановить {service}: {details or 'неизвестная ошибка'}")
+            log_error(f"Failed to stop {service}: {details or 'unknown error'}")
             continue
         stopped.append(service)
-        log_ok(f"Служба {service} остановлена.")
+        log_ok(f"Service {service} stopped.")
 
     if not stopped:
         log_warn(
-            "NetworkManager/wpa_supplicant не были активны. Убедитесь, что "
-            "интерфейс не удерживается другим менеджером сети."
+            "NetworkManager/wpa_supplicant were not active. Make sure the "
+            "interface is not held by another network manager."
         )
     time.sleep(1)
     return stopped
@@ -786,47 +785,47 @@ def stop_network_services() -> List[str]:
 
 def start_network_services(services: Sequence[str]) -> None:
     """
-    Запустить обратно службы, остановленные перед захватом.
+    Start back the services stopped before capture.
 
-    :param services: список имён служб (в порядке остановки).
+    :param services: list of service names (in stop order).
     """
     if not services:
         return
 
-    log_info("Восстанавливаю сетевые службы...")
+    log_info("Restoring network services...")
     for service in reversed(list(services)):
         result = run_command(["systemctl", "start", service], check=False)
         if result.returncode != 0:
             details = (result.stderr or result.stdout).strip()
-            log_error(f"Не удалось запустить {service}: {details or 'неизвестная ошибка'}")
+            log_error(f"Failed to start {service}: {details or 'unknown error'}")
         else:
-            log_ok(f"Служба {service} запущена.")
+            log_ok(f"Service {service} started.")
 
-    # Дадим NetworkManager время поднять соединение и проверим состояние.
+    # Give NetworkManager time to bring up the connection and check the state.
     time.sleep(2)
     for service in services:
         if _is_service_active(service):
             log_ok(f"{service}: active")
         else:
-            log_warn(f"{service} не перешла в состояние active — проверьте вручную: "
-                     f"systemctl status {service}")
+            log_warn(f"{service} did not reach the active state - check "
+                     f"manually: systemctl status {service}")
 
 
 # ---------------------------------------------------------------------------
-# Захват (hcxdumptool)
+# Capture (hcxdumptool)
 # ---------------------------------------------------------------------------
 
 
 def get_hcxdumptool_capabilities() -> Tuple[int, str]:
     """
-    Определить основную версию hcxdumptool и получить текст справки.
+    Detect the hcxdumptool major version and get the help text.
 
-    Версия важна, потому что синтаксис сильно отличается:
-      * 6.3.x: ``--filterlist_ap`` + ``--filtermode=2``, канал ``-c 6``;
-      * 7.x:   фильтрация через ``--bpfc``/``--bpf``, канал ``-c 6a``/``36b``.
+    The version matters because the syntax differs greatly:
+      * 6.3.x: ``--filterlist_ap`` + ``--filtermode=2``, channel ``-c 6``;
+      * 7.x:   filtering via ``--bpfc``/``--bpf``, channel ``-c 6a``/``36b``.
 
-    :return: (major_version, help_text). major_version == 0, если версию
-        определить не удалось.
+    :return: (major_version, help_text). major_version == 0 if the version
+        could not be determined.
     """
     version_result = run_command(["hcxdumptool", "--version"], check=False)
     help_result = run_command(["hcxdumptool", "-h"], check=False)
@@ -855,17 +854,17 @@ def format_hcxdumptool_channel(
     major: int,
 ) -> str:
     """
-    Отформатировать канал для флага ``-c`` с учётом версии hcxdumptool.
+    Format the channel for the ``-c`` flag based on the hcxdumptool version.
 
-    hcxdumptool 7.x требует указывать диапазон: ``6a`` (2.4 ГГц),
-    ``36b`` (5 ГГц), ``5c`` (6 ГГц), ``2d`` (60 ГГц). Без суффикса
-    версия 7.x канал не распознаёт. Версия 6.x принимает просто число.
+    hcxdumptool 7.x requires a band suffix: ``6a`` (2.4 GHz),
+    ``36b`` (5 GHz), ``5c`` (6 GHz), ``2d`` (60 GHz). Without a suffix
+    version 7.x does not recognize the channel. Version 6.x takes a number.
 
-    :param channel: номер канала.
-    :param frequency_mhz: частота из nmcli (если известна) — помогает
-        однозначно определить диапазон для 6 ГГц.
-    :param major: основная версия hcxdumptool.
-    :return: строка для ``-c``.
+    :param channel: channel number.
+    :param frequency_mhz: frequency from nmcli (if known) - helps
+        determine the band for 6 GHz unambiguously.
+    :param major: hcxdumptool major version.
+    :return: string for ``-c``.
     """
     if major < 7:
         return str(channel)
@@ -881,8 +880,8 @@ def format_hcxdumptool_channel(
         elif frequency_mhz >= 45000:
             band = "d"
     else:
-        # Эвристика, если частота неизвестна (6 ГГц каналы пересекаются
-        # по номерам с 2.4/5 ГГц, поэтому возможна неточность).
+        # Heuristic if the frequency is unknown (6 GHz channels overlap
+        # in numbers with 2.4/5 GHz, so an inaccuracy is possible).
         if channel <= 14:
             band = "a"
         elif 32 <= channel <= 196:
@@ -899,23 +898,23 @@ def prepare_target_filter(
     temp_files: List[str],
 ) -> List[str]:
     """
-    Подготовить фильтр hcxdumptool по BSSID для актуальной версии утилиты.
+    Prepare the hcxdumptool BSSID filter for the current tool version.
 
-    * hcxdumptool 6.3.x: используется ``--filterlist_ap`` с файлом в
-      hashcat-совместимом формате (12 hex-символов без разделителей) и
-      ``--filtermode=2`` (список целей; режим 1 — защитный список).
-    * hcxdumptool 7.x: ``--filterlist_ap`` удалён. Фильтр компилируется
-      самим hcxdumptool: ``--bpfc="wlan addr3 AABBCCDDEEFF"``, результат
-      сохраняется в файл и передаётся через ``--bpf=<file>``. Это работает,
-      если hcxdumptool собран с libpcap (флаг ``--bpfc`` есть в справке).
+    * hcxdumptool 6.3.x: ``--filterlist_ap`` is used with a file in
+      hashcat-compatible format (12 hex chars without separators) and
+      ``--filtermode=2`` (target list; mode 1 is a protection list).
+    * hcxdumptool 7.x: ``--filterlist_ap`` was removed. The filter is
+      compiled by hcxdumptool itself: ``--bpfc="wlan addr3 AABBCCDDEEFF"``,
+      the result is saved to a file and passed via ``--bpf=<file>``. This
+      works if hcxdumptool is built with libpcap (``--bpfc`` is in the help).
 
-    :param bssid: нормализованный MAC AA:BB:CC:DD:EE:FF.
-    :param help_text: вывод ``hcxdumptool -h``.
-    :param major: основная версия hcxdumptool.
-    :param temp_files: список временных файлов для последующей очистки
-        (функция добавляет в него созданные файлы).
-    :return: дополнительные аргументы для командной строки hcxdumptool.
-    :raises AuditError: если фильтрация по BSSID невозможна.
+    :param bssid: normalized MAC AA:BB:CC:DD:EE:FF.
+    :param help_text: output of ``hcxdumptool -h``.
+    :param major: hcxdumptool major version.
+    :param temp_files: list of temporary files for later cleanup
+        (the function appends created files to it).
+    :return: extra command line arguments for hcxdumptool.
+    :raises AuditError: if BSSID filtering is not possible.
     """
     hex_bssid = bssid.replace(":", "")
 
@@ -927,7 +926,7 @@ def prepare_target_filter(
         with os.fdopen(file_descriptor, "w", encoding="utf-8") as handle:
             handle.write(hex_bssid + "\n")
         temp_files.append(filter_path)
-        log_info(f"Фильтр hcxdumptool 6.x: BSSID {bssid} -> {filter_path}")
+        log_info(f"hcxdumptool 6.x filter: BSSID {bssid} -> {filter_path}")
         return [f"--filterlist_ap={filter_path}", "--filtermode=2"]
 
     # --- hcxdumptool 7.x ---------------------------------------------------
@@ -940,8 +939,8 @@ def prepare_target_filter(
             raw = compile_result.stderr or compile_result.stdout
             details = raw.decode("utf-8", errors="replace").strip()
             raise AuditError(
-                "Не удалось скомпилировать BPF-фильтр через "
-                f"'hcxdumptool --bpfc': {details or 'пустой ответ'}"
+                "Failed to compile the BPF filter via "
+                f"'hcxdumptool --bpfc': {details or 'empty response'}"
             )
         file_descriptor, bpf_path = tempfile.mkstemp(
             prefix="hcxdumptool-filter-", suffix=".bpf"
@@ -950,46 +949,46 @@ def prepare_target_filter(
             handle.write(compile_result.stdout)
         temp_files.append(bpf_path)
         log_info(
-            f"Фильтр hcxdumptool 7.x: BPF 'wlan addr3 {hex_bssid}' -> {bpf_path}"
+            f"hcxdumptool 7.x filter: BPF 'wlan addr3 {hex_bssid}' -> {bpf_path}"
         )
         return [f"--bpf={bpf_path}"]
 
     raise AuditError(
-        "Эта сборка hcxdumptool не поддерживает фильтр по BSSID: в справке "
-        "нет ни '--filterlist_ap', ни '--bpfc'. Установите hcxdumptool с "
-        "поддержкой libpcap (пакет обычно уже собран с ней) или версию 6.3.x, "
-        "либо запустите capture без --bssid, осознанно принимая, что "
-        "hcxdumptool будет воздействовать на все окрестные сети."
+        "This hcxdumptool build does not support BSSID filtering: the help "
+        "has neither '--filterlist_ap' nor '--bpfc'. Install hcxdumptool with "
+        "libpcap support (the package is usually built with it) or version "
+        "6.3.x, or run capture without --bssid, consciously accepting that "
+        "hcxdumptool will affect all nearby networks."
     )
 
 
 def normalize_bssid(value: str) -> str:
     """
-    Нормализовать MAC-адрес к виду aa:bb:cc:dd:ee:ff.
+    Normalize a MAC address to aa:bb:cc:dd:ee:ff form.
 
-    Принимает двоеточия, дефисы, точки или 12 hex-символов подряд.
+    Accepts colons, hyphens, dots or 12 hex characters in a row.
 
-    :raises AuditError: если после очистки не 12 hex-символов.
+    :raises AuditError: if there are not 12 hex chars after cleaning.
     """
     cleaned = re.sub(r"[^0-9a-fA-F]", "", value)
     if len(cleaned) != 12:
         raise AuditError(
-            f"Некорректный BSSID: {value!r}. Ожидается MAC вида AA:BB:CC:DD:EE:FF."
+            f"Invalid BSSID: {value!r}. Expected a MAC like AA:BB:CC:DD:EE:FF."
         )
     return ":".join(cleaned[index:index + 2] for index in range(0, 12, 2)).lower()
 
 
 def _stop_process(process: subprocess.Popen, grace: int = 10) -> None:
     """
-    Корректно остановить дочерний процесс: SIGINT, ожидание, затем SIGKILL.
+    Stop the child process gracefully: SIGINT, wait, then SIGKILL.
 
-    :param process: запущенный процесс hcxdumptool.
-    :param grace: сколько секунд ждать завершения после SIGINT.
+    :param process: the running hcxdumptool process.
+    :param grace: how many seconds to wait for exit after SIGINT.
     """
     if process.poll() is not None:
         return
 
-    log_info(f"Отправляю SIGINT процессу hcxdumptool (pid={process.pid}) ...")
+    log_info(f"Sending SIGINT to hcxdumptool (pid={process.pid}) ...")
     try:
         process.send_signal(signal.SIGINT)
     except ProcessLookupError:
@@ -997,20 +996,20 @@ def _stop_process(process: subprocess.Popen, grace: int = 10) -> None:
 
     try:
         process.wait(timeout=grace)
-        log_ok("hcxdumptool корректно завершился.")
+        log_ok("hcxdumptool exited gracefully.")
         return
     except subprocess.TimeoutExpired:
-        log_warn(f"Процесс не завершился за {grace} c, отправляю SIGKILL.")
+        log_warn(f"Process did not exit within {grace} s, sending SIGKILL.")
 
     process.kill()
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        log_error("Не удалось завершить процесс hcxdumptool даже через SIGKILL.")
+        log_error("Failed to terminate hcxdumptool even with SIGKILL.")
 
 
 def _pump_output(process: subprocess.Popen) -> None:
-    """Поток-читатель: построчно выводит stdout hcxdumptool с отступом."""
+    """Reader thread: prints hcxdumptool stdout line by line with an indent."""
     if process.stdout is None:
         return
     try:
@@ -1019,58 +1018,58 @@ def _pump_output(process: subprocess.Popen) -> None:
             if text:
                 print(f"    | {text}", flush=True)
     except (ValueError, OSError):
-        # Пайп закрылся при завершении процесса — это нормально.
+        # The pipe closed when the process ended - this is normal.
         pass
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
     """
-    Захватить WPA handshake / PMKID с выбранной сети через hcxdumptool.
+    Capture a WPA handshake / PMKID from the selected network via hcxdumptool.
 
-    Поддерживаются две ветки синтаксиса (определяются автоматически по
-    выводу ``hcxdumptool --version`` и ``hcxdumptool -h``):
+    Two syntax branches are supported (detected automatically from
+    ``hcxdumptool --version`` and ``hcxdumptool -h`` output):
 
     * hcxdumptool 6.3.x:
-        - ``--filterlist_ap=<file>`` — файл со списком MAC точек доступа
-          в hashcat-совместимом формате: 12 hex-символов без разделителей,
-          по одному в строке (в версиях < 6.3.0 формат другой);
-        - ``--filtermode=2`` — использовать список как список ЦЕЛЕЙ
-          (режим 1 = защитный список, т.е. «игнорировать эти AP»);
-        - канал: ``-c 6``.
+        - ``--filterlist_ap=<file>`` - a file with a list of AP MACs
+          in hashcat-compatible format: 12 hex chars without separators,
+          one per line (the format differs in versions < 6.3.0);
+        - ``--filtermode=2`` - use the list as a TARGET list
+          (mode 1 = protection list, i.e. "ignore these APs");
+        - channel: ``-c 6``.
     * hcxdumptool 7.x/8.x:
-        - ``--filterlist_ap`` и ``--filtermode`` удалены; фильтр задаётся
-          как ``--bpfc="wlan addr3 <MAC>"`` (компиляция libpcap) и
-          ``--bpf=<file>`` с готовым BPF;
-        - канал требует суффикс диапазона: ``6a`` (2.4 ГГц), ``36b``
-          (5 ГГц), ``5c`` (6 ГГц), ``2d`` (60 ГГц).
+        - ``--filterlist_ap`` and ``--filtermode`` were removed; the filter
+          is set as ``--bpfc="wlan addr3 <MAC>"`` (libpcap compilation) and
+          ``--bpf=<file>`` with a ready BPF;
+        - the channel requires a band suffix: ``6a`` (2.4 GHz), ``36b``
+          (5 GHz), ``5c`` (6 GHz), ``2d`` (60 GHz).
 
-    :param args: argparse-аргументы capture.
-    :return: код возврата процесса.
+    :param args: capture argparse arguments.
+    :return: process return code.
     """
     if shutil.which("systemctl") is None:
         raise AuditError(
-            "Не найден systemctl. Для capture необходима система с systemd."
+            "systemctl not found. capture requires a systemd-based system."
         )
 
     iface = pick_interface(args.interface)
     if not is_wireless_interface(iface):
-        raise AuditError(f"Интерфейс {iface} не является Wi-Fi интерфейсом.")
+        raise AuditError(f"Interface {iface} is not a Wi-Fi interface.")
 
     bssid: Optional[str] = normalize_bssid(args.bssid) if args.bssid else None
     channel: Optional[int] = args.channel
     if channel is not None and not 1 <= channel <= 233:
-        raise AuditError(f"Некорректный канал: {channel} (допустимо 1..233).")
+        raise AuditError(f"Invalid channel: {channel} (allowed 1..233).")
 
     output = Path(args.output).expanduser()
     if output.exists() and not args.dry_run:
         raise AuditError(
-            f"Файл уже существует: {output}. Удалите его или выберите другое имя "
-            "(например, с меткой времени)."
+            f"File already exists: {output}. Delete it or choose another name "
+            "(for example, with a timestamp)."
         )
     if not output.parent.exists():
-        raise AuditError(f"Каталог для результата не существует: {output.parent}")
+        raise AuditError(f"Output directory does not exist: {output.parent}")
 
-    # Канал и частота из кэша nmcli нужны до остановки NetworkManager.
+    # The channel and frequency from the nmcli cache are needed before stop.
     target_frequency: Optional[int] = None
     if bssid is not None:
         found_channel, target_frequency = lookup_bssid_details(bssid)
@@ -1078,13 +1077,13 @@ def cmd_capture(args: argparse.Namespace) -> int:
             if channel is None:
                 channel = found_channel
                 log_ok(
-                    f"Канал не указан, найден в кэше nmcli: {channel} "
-                    f"({target_frequency or '?'} МГц) для {bssid}."
+                    f"Channel not specified, found in the nmcli cache: {channel} "
+                    f"({target_frequency or '?'} MHz) for {bssid}."
                 )
             elif found_channel != channel:
                 log_warn(
-                    f"Указан канал {channel}, но nmcli видит {bssid} "
-                    f"на канале {found_channel}."
+                    f"Channel {channel} specified, but nmcli sees {bssid} "
+                    f"on channel {found_channel}."
                 )
 
     temp_files: List[str] = []
@@ -1105,17 +1104,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
     try:
         major, help_text = get_hcxdumptool_capabilities()
         if major:
-            log_info(f"Обнаружен hcxdumptool {major}.x.")
+            log_info(f"Detected hcxdumptool {major}.x.")
         else:
-            log_warn("Не удалось определить версию hcxdumptool по --version/-h.")
+            log_warn("Could not determine the hcxdumptool version via --version/-h.")
 
         filter_args: List[str] = []
         if bssid is not None:
             filter_args = prepare_target_filter(bssid, help_text, major, temp_files)
         else:
             log_warn(
-                "BSSID не указан: фильтра нет, hcxdumptool будет воздействовать "
-                "на все окрестные сети. Для точечного захвата укажите --bssid."
+                "BSSID not specified: no filter, hcxdumptool will affect "
+                "all nearby networks. For targeted capture specify --bssid."
             )
 
         command: List[str] = ["hcxdumptool", "-i", iface, "-w", str(output)]
@@ -1127,12 +1126,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
         command.extend(filter_args)
 
         if args.dry_run:
-            log_info("Dry-run. Команда: " + " ".join(command))
+            log_info("Dry-run. Command: " + " ".join(command))
             return 0
 
-        # Pre-flight проверки выполняются до остановки служб.
+        # Pre-flight checks run before stopping services.
         if not os.access(str(output.parent), os.W_OK):
-            raise AuditError(f"Нет прав на запись в каталог: {output.parent}")
+            raise AuditError(f"No write permission for directory: {output.parent}")
 
         if shutil.which("rfkill") is not None:
             rfkill_result = run_command(["rfkill", "list"], check=False)
@@ -1140,31 +1139,31 @@ def cmd_capture(args: argparse.Namespace) -> int:
             if ("Soft blocked: yes" in rfkill_output
                     or "Hard blocked: yes" in rfkill_output):
                 log_warn(
-                    "Обнаружена блокировка rfkill (Soft/Hard blocked: yes). "
-                    "Выполните: sudo rfkill unblock wifi"
+                    "rfkill block detected (Soft/Hard blocked: yes). "
+                    "Run: sudo rfkill unblock wifi"
                 )
 
         for svc in ("iwd", "connman"):
             if _is_service_active(svc):
                 log_warn(
-                    f"Служба {svc} активна. rawauth останавливает только "
-                    "NetworkManager и wpa_supplicant; hcxdumptool может упасть "
-                    "с 'interface busy'."
+                    f"Service {svc} is active. rawauth only stops "
+                    "NetworkManager and wpa_supplicant; hcxdumptool may fail "
+                    "with 'interface busy'."
                 )
 
         stopped_services = stop_network_services()
 
-        log_info("Запуск: " + " ".join(command))
+        log_info("Starting: " + " ".join(command))
         if channel is None:
-            log_warn("Канал не задан — hcxdumptool будет перебирать каналы, "
-                     "захват может занять больше времени.")
+            log_warn("Channel not set - hcxdumptool will iterate over "
+                     "channels, capture may take longer.")
 
         if sigterm_received:
             raise KeyboardInterrupt
 
-        # Для длительного процесса используем Popen: нужен PID, чтобы
-        # отправить SIGINT. Все короткие команды идут через run_command()
-        # (subprocess.run с capture_output=True).
+        # For a long-running process use Popen: the PID is needed to
+        # send SIGINT. All short commands go through run_command()
+        # (subprocess.run with capture_output=True).
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -1178,16 +1177,16 @@ def cmd_capture(args: argparse.Namespace) -> int:
         )
         reader.start()
 
-        log_info(f"Захват до {duration} c. Для досрочной остановки нажмите Ctrl+C.")
+        log_info(f"Capturing for up to {duration} s. Press Ctrl+C to stop early.")
         deadline = time.monotonic() + duration
         while process.poll() is None:
             if sigterm_received:
                 interrupted = True
-                log_warn("Получен SIGTERM — прерываю захват и восстанавливаю сеть...")
+                log_warn("Received SIGTERM - stopping capture, restoring network...")
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                log_info(f"Время захвата ({duration} c) истекло.")
+                log_info(f"Capture time ({duration} s) expired.")
                 break
             time.sleep(min(0.5, remaining))
 
@@ -1195,17 +1194,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
             _stop_process(process)
         else:
             log_warn(
-                f"hcxdumptool завершился самостоятельно "
-                f"(код {process.returncode}) до истечения таймаута."
+                f"hcxdumptool exited by itself "
+                f"(code {process.returncode}) before the timeout."
             )
     except KeyboardInterrupt:
         interrupted = True
-        log_warn("Получен Ctrl+C — прерываю захват и восстанавливаю сеть...")
+        log_warn("Received Ctrl+C - interrupting capture and restoring network...")
     finally:
-        # SIGTERM во время cleanup не должен прерывать восстановление.
+        # SIGTERM during cleanup must not interrupt restoration.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
-            # Порядок важен: сначала останавливаем процесс, потом возвращаем сеть.
+            # Order matters: stop the process first, then restore the network.
             if process is not None:
                 _stop_process(process)
                 if reader is not None:
@@ -1219,30 +1218,30 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 try:
                     os.unlink(temp_path)
                 except OSError as exc:
-                    log_warn(f"Не удалось удалить временный файл {temp_path}: {exc}")
+                    log_warn(f"Failed to remove temporary file {temp_path}: {exc}")
             if stopped_services:
                 start_network_services(stopped_services)
         finally:
             signal.signal(signal.SIGTERM, prev_handler)
 
     if interrupted:
-        log_warn("Захват прерван пользователем.")
+        log_warn("Capture interrupted by the user.")
         return 130
 
     if not output.exists():
         raise AuditError(
-            f"hcxdumptool не создал файл {output}. Проверьте вывод выше: "
-            "возможно, адаптер не поддерживает monitor mode или занят."
+            f"hcxdumptool did not create file {output}. Check the output above: "
+            "the adapter may not support monitor mode or may be busy."
         )
     size = output.stat().st_size
     if size == 0:
         raise AuditError(
-            f"Файл {output} пуст. Вероятно, за время захвата не было пакетов."
+            f"File {output} is empty. Probably no packets during capture."
         )
 
-    log_ok(f"Захват сохранён: {output} ({size} байт).")
+    log_ok(f"Capture saved: {output} ({size} bytes).")
     log_info(
-        "Дальше выполните конвертацию:\n"
+        "Next, run the conversion:\n"
         f"    sudo {cli_invocation()} convert --input {output} "
         f"--output {output.with_suffix('.hc22000')}"
     )
@@ -1250,12 +1249,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Конвертация (hcxpcapngtool)
+# Conversion (hcxpcapngtool)
 # ---------------------------------------------------------------------------
 
 
 def _extract_count(text: str, pattern: str) -> Optional[int]:
-    """Найти число по регулярному выражению (регистронезависимо)."""
+    """Find a number by regular expression (case-insensitive)."""
     match = re.search(pattern, text, re.IGNORECASE)
     if not match:
         return None
@@ -1267,11 +1266,10 @@ def _extract_count(text: str, pattern: str) -> Optional[int]:
 
 def count_hashes_in_file(path: Path) -> Tuple[int, int]:
     """
-    Посчитать строки hashcat 22000 в файле.
+    Count hashcat 22000 lines in a file.
 
-    :return: (количество PMKID, количество EAPOL-пар). Строки формата
-        hashcat 22000 начинаются с ``WPA*01*`` (PMKID) или ``WPA*02*``
-        (EAPOL).
+    :return: (PMKID count, EAPOL pair count). hashcat 22000 lines
+        start with ``WPA*01*`` (PMKID) or ``WPA*02*`` (EAPOL).
     """
     pmkid = 0
     eapol = 0
@@ -1283,40 +1281,40 @@ def count_hashes_in_file(path: Path) -> Tuple[int, int]:
                 elif line.startswith("WPA*02*"):
                     eapol += 1
     except OSError as exc:
-        log_warn(f"Не удалось прочитать {path}: {exc}")
+        log_warn(f"Failed to read {path}: {exc}")
     return pmkid, eapol
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
     """
-    Конвертировать pcapng в hashcat 22000 через hcxpcapngtool.
+    Convert pcapng to hashcat 22000 via hcxpcapngtool.
 
-    :param args: argparse-аргументы convert.
-    :return: код возврата процесса.
+    :param args: convert argparse arguments.
+    :return: process return code.
     """
     input_path = Path(args.input).expanduser()
     output_path = Path(args.output).expanduser()
 
     if not input_path.is_file():
-        raise AuditError(f"Входной файл не найден: {input_path}")
+        raise AuditError(f"Input file not found: {input_path}")
     if input_path.stat().st_size == 0:
-        raise AuditError(f"Входной файл пуст: {input_path}")
+        raise AuditError(f"Input file is empty: {input_path}")
     if not output_path.parent.exists():
-        raise AuditError(f"Каталог для результата не существует: {output_path.parent}")
+        raise AuditError(f"Output directory does not exist: {output_path.parent}")
     if output_path.exists():
         raise AuditError(
-            f"Файл уже существует: {output_path}. Удалите его или выберите другое "
-            "имя (например, с меткой времени)."
+            f"File already exists: {output_path}. Delete it or choose another "
+            "name (for example, with a timestamp)."
         )
 
-    log_info(f"Конвертирую {input_path} -> {output_path} ...")
+    log_info(f"Converting {input_path} -> {output_path} ...")
     result = run_command(
         ["hcxpcapngtool", "-o", str(output_path), str(input_path)],
         check=False,
     )
     combined = "\n".join(part for part in (result.stdout, result.stderr) if part)
 
-    # Печатаем только содержательные строки, чтобы не засорять вывод.
+    # Print only meaningful lines to avoid cluttering the output.
     summary_pattern = re.compile(
         r"(EAPOL|PMKID|hashcat|22000|written|packet|processed|error|warning|failed)",
         re.IGNORECASE,
@@ -1328,22 +1326,22 @@ def cmd_convert(args: argparse.Namespace) -> int:
             print(f"    | {stripped}")
             printed = True
     if not printed and result.returncode != 0:
-        log_error("hcxpcapngtool не вывел диагностику, код "
+        log_error("hcxpcapngtool produced no diagnostics, code "
                   f"{result.returncode}.")
 
     if result.returncode != 0:
-        log_warn(f"hcxpcapngtool завершился с кодом {result.returncode}.")
+        log_warn(f"hcxpcapngtool exited with code {result.returncode}.")
 
     if not output_path.exists():
         raise AuditError(
-            f"hcxpcapngtool не создал файл {output_path}. "
-            "Проверьте, что входной pcapng содержит handshake/PMKID."
+            f"hcxpcapngtool did not create file {output_path}. "
+            "Check that the input pcapng contains a handshake/PMKID."
         )
     size = output_path.stat().st_size
     if size == 0:
         raise AuditError(
-            f"Файл {output_path} пуст — в pcapng не найдено ни одного "
-            "handshake/PMKID."
+            f"File {output_path} is empty - no handshake/PMKID "
+            "found in the pcapng."
         )
 
     pmkid_total, eapol_total = count_hashes_in_file(output_path)
@@ -1352,39 +1350,39 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     if tool_pmkid is not None or tool_eapol is not None:
         log_info(
-            "Отчёт hcxpcapngtool: "
+            "hcxpcapngtool report: "
             f"PMKID={tool_pmkid if tool_pmkid is not None else '?'}, "
             f"EAPOL={tool_eapol if tool_eapol is not None else '?'}"
         )
 
-    log_ok(f"Готово: {output_path} ({size} байт).")
+    log_ok(f"Done: {output_path} ({size} bytes).")
     log_ok(
-        f"Хешей в файле: PMKID={pmkid_total}, EAPOL={eapol_total} "
-        f"(всего {pmkid_total + eapol_total})."
+        f"Hashes in file: PMKID={pmkid_total}, EAPOL={eapol_total} "
+        f"(total {pmkid_total + eapol_total})."
     )
     if pmkid_total + eapol_total == 0:
-        log_warn("В выходном файле нет строк WPA* — проверьте исходный pcapng.")
+        log_warn("No WPA* lines in the output file - check the source pcapng.")
         return 1
     log_info(
-        "Проверка пароля:\n"
+        "Password check:\n"
         f"    hashcat -m 22000 {output_path} /path/to/wordlist.txt"
     )
     return 0
 
 
 # ---------------------------------------------------------------------------
-# Подкоманды: info / scan / ip
+# Subcommands: info / scan / ip
 # ---------------------------------------------------------------------------
 
 
 def cmd_info(args: argparse.Namespace) -> int:
-    """Показать модель адаптера и состояние Wi-Fi интерфейсов."""
-    log_info("Собираю сведения об адаптерах и интерфейсах...")
+    """Show the adapter model and Wi-Fi interface states."""
+    log_info("Collecting adapter and interface information...")
     interfaces = get_wifi_interfaces()
     if not interfaces:
         raise AuditError(
-            "Wi-Fi интерфейсы не найдены. Проверьте, что адаптер подключён, "
-            "драйвер загружен и Wi-Fi не отключён через rfkill."
+            "Wi-Fi interfaces not found. Check that the adapter is connected, "
+            "the driver is loaded and Wi-Fi is not disabled via rfkill."
         )
 
     states = get_nmcli_device_states()
@@ -1399,56 +1397,56 @@ def cmd_info(args: argparse.Namespace) -> int:
         adapter = get_adapter_info(name)
 
         print()
-        print(f"[+] Интерфейс: {name}")
-        print(f"    Состояние : {state} (подключение: {connection})")
-        print(f"    Тип       : {entry.get('type', '?')}")
+        print(f"[+] Interface: {name}")
+        print(f"    State     : {state} (connection: {connection})")
+        print(f"    Type      : {entry.get('type', '?')}")
         print(f"    MAC       : {mac}")
-        print(f"    Канал     : {entry.get('channel', '?')}")
-        print(f"    Модель    : {adapter['model']}")
-        print(f"    Драйвер   : {adapter['driver']}")
-        print(f"    Шина      : {adapter['bus']}")
+        print(f"    Channel   : {entry.get('channel', '?')}")
+        print(f"    Model     : {adapter['model']}")
+        print(f"    Driver    : {adapter['driver']}")
+        print(f"    Bus       : {adapter['bus']}")
         if adapter["ids"]:
             print(f"    ID        : {adapter['ids']}")
 
-    log_ok(f"Найдено Wi-Fi интерфейсов: {len(interfaces)}")
+    log_ok(f"Wi-Fi interfaces found: {len(interfaces)}")
     return 0
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
-    """Просканировать эфир и показать таблицу сетей."""
-    log_info("Сканирую эфир через NetworkManager (это может занять несколько секунд)...")
+    """Scan the air and show a table of networks."""
+    log_info("Scanning the air via NetworkManager (this may take a few seconds)...")
     networks = scan_networks(rescan=True)
 
     interface_names = [entry["iface"] for entry in get_wifi_interfaces()]
     if interface_names:
-        log_info("Wi-Fi интерфейсы: " + ", ".join(interface_names))
+        log_info("Wi-Fi interfaces: " + ", ".join(interface_names))
 
     if not networks:
-        log_warn("Сети не найдены. Проверьте, что Wi-Fi включён: nmcli radio wifi on")
+        log_warn("No networks found. Check that Wi-Fi is enabled: nmcli radio wifi on")
         return 0
 
     print()
     print_network_table(networks)
     print()
-    log_ok(f"Найдено сетей: {len(networks)}")
+    log_ok(f"Networks found: {len(networks)}")
     return 0
 
 
 def cmd_ip(args: argparse.Namespace) -> int:
-    """Показать IPv4-адрес интерфейса и IP-адрес шлюза."""
+    """Show the interface IPv4 address and the gateway IP address."""
     iface = args.interface
     if iface is None:
         default_iface = get_default_route_interface()
         if default_iface and is_wireless_interface(default_iface):
             iface = default_iface
-            log_info(f"Использую интерфейс маршрута по умолчанию: {iface}")
+            log_info(f"Using the default route interface: {iface}")
         else:
             iface = pick_interface(None)
 
     if not (Path("/sys/class/net") / iface).exists():
-        raise AuditError(f"Интерфейс не найден: {iface}")
+        raise AuditError(f"Interface not found: {iface}")
 
-    log_info(f"Получаю IP-адреса для {iface} ...")
+    log_info(f"Getting IP addresses for {iface} ...")
     addresses, gateway = get_ip_info(iface)
 
     states = get_nmcli_device_states()
@@ -1456,18 +1454,18 @@ def cmd_ip(args: argparse.Namespace) -> int:
     mac = read_sysfs_text(Path("/sys/class/net") / iface / "address") or "?"
 
     print()
-    print(f"[+] Интерфейс : {iface}")
-    print(f"    Состояние : {state}")
+    print(f"[+] Interface : {iface}")
+    print(f"    State     : {state}")
     print(f"    MAC       : {mac}")
     if addresses:
         for address in addresses:
             print(f"    IPv4      : {address}")
     else:
-        log_warn("У интерфейса нет IPv4-адреса (возможно, он не подключён).")
+        log_warn("The interface has no IPv4 address (it may not be connected).")
     if gateway:
-        print(f"    Шлюз      : {gateway}")
+        print(f"    Gateway   : {gateway}")
     else:
-        log_warn("Не удалось определить IP-адрес шлюза по умолчанию.")
+        log_warn("Could not determine the default gateway IP address.")
     return 0
 
 
@@ -1477,86 +1475,86 @@ def cmd_ip(args: argparse.Namespace) -> int:
 
 
 def positive_int(value: str) -> int:
-    """argparse-тип: целое число больше нуля."""
+    """argparse type: an integer greater than zero."""
     try:
         number = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError(f"ожидается целое число, получено {value!r}") from exc
+        raise argparse.ArgumentTypeError(f"expected an integer, got {value!r}") from exc
     if number <= 0:
-        raise argparse.ArgumentTypeError("значение должно быть больше нуля")
+        raise argparse.ArgumentTypeError("value must be greater than zero")
     return number
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """Создать argparse-парсер со всеми подкомандами."""
+    """Create the argparse parser with all subcommands."""
     parser = argparse.ArgumentParser(
         prog="main.py",
-        description="Аудит Wi-Fi сети: информация об адаптере, сканирование, "
-                    "IP, захват handshake/PMKID и конвертация в hashcat 22000.",
-        epilog="Используйте только на своих сетях или с письменным разрешением.",
+        description="Wi-Fi network audit: adapter info, scanning, "
+                    "IP, handshake/PMKID capture and conversion to hashcat 22000.",
+        epilog="Use only on your own networks or with written permission.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     info_parser = subparsers.add_parser(
-        "info", help="показать модель Wi-Fi адаптера и интерфейсы"
+        "info", help="show the Wi-Fi adapter model and interfaces"
     )
     info_parser.set_defaults(func=cmd_info)
 
     scan_parser = subparsers.add_parser(
-        "scan", help="просканировать эфир и показать список сетей"
+        "scan", help="scan the air and show the network list"
     )
     scan_parser.set_defaults(func=cmd_scan)
 
     ip_parser = subparsers.add_parser(
-        "ip", help="показать IP-адрес интерфейса и шлюза"
+        "ip", help="show the interface and gateway IP address"
     )
     ip_parser.add_argument(
         "--interface", "-i", metavar="IFACE",
-        help="Wi-Fi интерфейс (по умолчанию — маршрут по умолчанию или первый Wi-Fi)"
+        help="Wi-Fi interface (default - default route or first Wi-Fi)"
     )
     ip_parser.set_defaults(func=cmd_ip)
 
     capture_parser = subparsers.add_parser(
-        "capture", help="захватить WPA handshake / PMKID через hcxdumptool"
+        "capture", help="capture a WPA handshake / PMKID via hcxdumptool"
     )
     capture_parser.add_argument(
         "--interface", "-i", metavar="IFACE",
-        help="Wi-Fi интерфейс (по умолчанию — первый найденный)"
+        help="Wi-Fi interface (default - first found)"
     )
     capture_parser.add_argument(
         "--bssid", "-b", metavar="MAC",
-        help="BSSID целевой точки доступа (AA:BB:CC:DD:EE:FF)"
+        help="target access point BSSID (AA:BB:CC:DD:EE:FF)"
     )
     capture_parser.add_argument(
         "--channel", "-c", type=int, metavar="N",
-        help="канал (диапазон 6a/36b для hcxdumptool 7+ подставляется "
-             "автоматически; если не указан — берётся из кэша nmcli "
-             "или перебираются все каналы)"
+        help="channel (the 6a/36b band for hcxdumptool 7+ is added "
+             "automatically; if not set - taken from the nmcli cache "
+             "or all channels are scanned)"
     )
     capture_parser.add_argument(
         "--output", "-o", metavar="FILE", default="capture.pcapng",
-        help="выходной pcapng (по умолчанию capture.pcapng)"
+        help="output pcapng (default capture.pcapng)"
     )
     capture_parser.add_argument(
         "--duration", "-d", type=positive_int, metavar="SEC", default=60,
-        help="длительность захвата в секундах (по умолчанию 60)"
+        help="capture duration in seconds (default 60)"
     )
     capture_parser.add_argument(
         "--dry-run", action="store_true",
-        help="показать команду hcxdumptool и выйти без остановки служб"
+        help="show the hcxdumptool command and exit without stopping services"
     )
     capture_parser.set_defaults(func=cmd_capture)
 
     convert_parser = subparsers.add_parser(
-        "convert", help="конвертировать pcapng в hashcat 22000"
+        "convert", help="convert pcapng to hashcat 22000"
     )
     convert_parser.add_argument(
         "--input", "-i", metavar="FILE.pcapng", required=True,
-        help="входной pcapng от hcxdumptool"
+        help="input pcapng from hcxdumptool"
     )
     convert_parser.add_argument(
         "--output", "-o", metavar="FILE.hc22000", required=True,
-        help="выходной файл hashcat 22000"
+        help="output hashcat 22000 file"
     )
     convert_parser.set_defaults(func=cmd_convert)
 
@@ -1564,7 +1562,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    """Точка входа: разобрать аргументы, проверить окружение, выполнить команду."""
+    """Entry point: parse arguments, check the environment, run the command."""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -1580,10 +1578,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         log_error(str(exc))
         return 1
     except KeyboardInterrupt:
-        log_warn("Операция прервана пользователем (Ctrl+C).")
+        log_warn("Operation interrupted by the user (Ctrl+C).")
         return 130
     except Exception as exc:  # noqa: BLE001
-        log_error(f"Непредвиденная ошибка: {exc}")
+        log_error(f"Unexpected error: {exc}")
         return 1
 
 
