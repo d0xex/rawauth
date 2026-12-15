@@ -114,3 +114,16 @@ hashcat -m 22000 capture.hc22000 /path/to/wordlist.txt
 - `convert` не перезаписывает существующий выходной файл.
 
 Полная справка по всем командам: `rawauth <команда> --help`.
+
+## Локальный тест (без железа)
+
+![rawauth e2e test](assets/e2e_hwsim.png)
+
+End-to-end тест на `mac80211_hwsim` (виртуальный Wi-Fi). Реальное Wi-Fi-железо не затрагивается.
+
+    sudo ./tests/e2e_hwsim.sh
+
+При ошибке артефакты (логи, захват, `.hc22000`) сохраняются в `/tmp/rawauth-e2e.*`.
+
+Если тест был убит (kill -9) и остались артефакты/модуль:
+`sudo ./tests/e2e_hwsim.sh --cleanup`.

@@ -114,3 +114,16 @@ The wordlist is not included in this repository. Use the Kali wordlists (`/usr/s
 - `convert` does not overwrite an existing output file.
 
 Full help for all commands: `rawauth <command> --help`.
+
+## Local test (no hardware)
+
+![rawauth e2e test](assets/e2e_hwsim.png)
+
+End-to-end test using `mac80211_hwsim` (virtual Wi-Fi). Real Wi-Fi hardware is not touched.
+
+    sudo ./tests/e2e_hwsim.sh
+
+On failure artifacts (logs, capture, `.hc22000`) are kept in `/tmp/rawauth-e2e.*`.
+
+If the test was killed (kill -9) and leftovers remain (module, temp files):
+`sudo ./tests/e2e_hwsim.sh --cleanup`.
