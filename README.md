@@ -1,92 +1,116 @@
+English | [Русский](README.ru.md)
+
 # rawauth
 
-Обёртка над системными утилитами для аудита Wi-Fi: адаптеры, сканирование, IP, захват handshake/PMKID и конвертация в hashcat 22000.
+Wrapper around system utilities for Wi-Fi auditing: adapters, scanning, IP, handshake/PMKID capture and conversion to hashcat 22000.
 
-## Правовая оговорка
+## Legal notice
 
-Используйте инструмент только на собственных сетях или на сетях, на аудит которых есть письменное разрешение владельца.
-Захват WPA handshake/PMKID без разрешения может нарушать законодательство вашей страны.
-Автор кода не несёт ответственности за неправомерное использование.
+Use this tool only on your own networks or on networks for which you have written permission from the owner.
+Capturing a WPA handshake/PMKID without permission may violate the laws of your country.
+The author is not responsible for any misuse.
 
-## Требования
+## Requirements
 
-- Linux с systemd (для `systemctl`).
-- Права root, запуск через `sudo`.
-- Wi-Fi адаптер с monitor mode, injection и active monitor.
-- Утилиты: `nmcli`, `iw`, `lspci`, `lsusb`, `hcxdumptool`, `hcxpcapngtool`.
+- Linux with systemd (for `systemctl`).
+- Root privileges, run via `sudo`.
+- Wi-Fi adapter with monitor mode, injection and active monitor support.
+- Utilities: `nmcli`, `iw`, `lspci`, `lsusb`, `hcxdumptool`, `hcxpcapngtool`.
 
-## Установка зависимостей
+## Install
+
+User installation with pipx:
 
 ```bash
-sudo apt update && sudo apt install network-manager iw pciutils usbutils hcxdumptool hcxtools
+pipx install .
+pipx install git+https://github.com/d0xex/rawauth
 ```
 
-На Kali/Parrot уже установлено.
+System-wide installation:
 
-## Адаптер
+```bash
+sudo pipx install --global .
+sudo pip install .
+```
 
-| Чипсет | Драйвер | Пример модели |
-|---|---|---|
-| Atheros AR9271 | ath9k_htc | TP-Link TL-WN722N v1 |
-| Ralink RT3070 | rt2800usb | Alfa AWUS036NH |
-| Realtek RTL8812AU | rtl8812au | Alfa AWUS036ACH |
-| MediaTek MT7612U | mt76x2u | Alfa AWUS036ACM |
+When installed as a user, `~/.local/bin` is not in `sudo`'s PATH. Use one of these forms:
 
-Не подходят: Intel, Broadcom, Qualcomm, MT7921U.
+```bash
+sudo env "PATH=$PATH" rawauth info
+sudo $(command -v rawauth) info
+```
 
-## Команды
+Alternatively, create a symlink in `/usr/local/bin`.
 
-### info
+Without installation:
 
 ```bash
 sudo python3 main.py info
 ```
 
+## Adapter
+
+| Chipset | Driver | Example model |
+|---|---|---|
+| MediaTek MT7612U | mt76x2u | Alfa AWUS036ACM |
+| MediaTek MT7610U | mt76x0u | Alfa AWUS036ACHM |
+| Atheros AR9271 | ath9k_htc | TP-Link TL-WN722N v1 |
+
+Not suitable: Intel, Broadcom, Qualcomm, MT7921U.
+
+## Commands
+
+### info
+
+```bash
+sudo rawauth info
+```
+
 ### scan
 
 ```bash
-sudo python3 main.py scan
+sudo rawauth scan
 ```
 
 ### ip
 
 ```bash
-sudo python3 main.py ip
-sudo python3 main.py ip --interface wlan0
+sudo rawauth ip
+sudo rawauth ip --interface wlan0
 ```
 
 ### capture
 
 ```bash
-sudo python3 main.py capture --interface wlan0 --bssid AA:BB:CC:DD:EE:FF --channel 6 --output capture.pcapng --duration 60
-sudo python3 main.py capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
+sudo rawauth capture --interface wlan0 --bssid AA:BB:CC:DD:EE:FF --channel 6 --output capture.pcapng --duration 60
+sudo rawauth capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 ```
 
-Проверить команду без остановки служб и без запуска захвата: `--dry-run`.
-
-Флаги: `-i` интерфейс, `-b` BSSID, `-c` канал, `-o` файл, `-d` секунды. При hcxdumptool 7+ суффикс `6a`/`36b` подставляется автоматически.
+Check the command without stopping services and without starting capture: `--dry-run`.
 
 ### convert
 
 ```bash
-sudo python3 main.py convert --input capture.pcapng --output capture.hc22000
+sudo rawauth convert --input capture.pcapng --output capture.hc22000
 ```
 
-На выходе `.hc22000` со строками `WPA*01*` (PMKID) и `WPA*02*` (EAPOL).
+The output is `.hc22000` with `WPA*01*` (PMKID) and `WPA*02*` (EAPOL) lines.
 
-Полная справка по флагам: `python3 main.py <команда> --help`.
-
-## Брутфорс
+## Brute
 
 ```bash
-hashcat -m 22000 capture.hc22000 wordlist.txt
+hashcat -m 22000 capture.hc22000 /path/to/wordlist.txt
 ```
 
-## Известные ограничения
+## Wordlist
 
-- `systemd` обязателен: без `systemctl` команда `capture` завершится ошибкой.
-- На время `capture` останавливаются активные `NetworkManager` и `wpa_supplicant`.
-- Если сеть удерживает `iwd` / `connman` / `dhcpcd`, `hcxdumptool` может
-  упасть с `interface busy`. `iwd` и `connman` скрипт проверяет и
-  предупреждает, но не останавливает; `dhcpcd` не проверяется.
-- `convert` не перезаписывает существующий выходной файл.
+The wordlist is not included in this repository. Use the Kali wordlists (`/usr/share/wordlists`) or SecLists (<https://github.com/danielmiessler/SecLists>), and replace `/path/to/wordlist.txt` in the example with the actual path.
+
+## Limitations
+
+- `systemd` is required: without `systemctl` the `capture` command fails.
+- Active `NetworkManager` and `wpa_supplicant` are stopped during `capture`.
+- If the network is held by `iwd` / `connman` / `dhcpcd`, `hcxdumptool` may fail with `interface busy`. `iwd` and `connman` are checked and warned about but not stopped; `dhcpcd` is not checked.
+- `convert` does not overwrite an existing output file.
+
+Full help for all commands: `rawauth <command> --help`.

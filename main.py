@@ -110,6 +110,14 @@ def log_error(message: str) -> None:
     print(f"[-] {message}", file=sys.stderr, flush=True)
 
 
+def cli_invocation() -> str:
+    """Команда для подсказок: rawauth при установке, иначе python3 main.py."""
+    name = Path(sys.argv[0]).name
+    if name == "rawauth":
+        return "rawauth"
+    return f"python3 {name}"
+
+
 # ---------------------------------------------------------------------------
 # Обёртка над subprocess
 # ---------------------------------------------------------------------------
@@ -1235,7 +1243,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     log_ok(f"Захват сохранён: {output} ({size} байт).")
     log_info(
         "Дальше выполните конвертацию:\n"
-        f"    sudo python3 {sys.argv[0]} convert --input {output} "
+        f"    sudo {cli_invocation()} convert --input {output} "
         f"--output {output.with_suffix('.hc22000')}"
     )
     return 0
