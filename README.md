@@ -88,6 +88,8 @@ sudo rawauth capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 
 Check the command without stopping services and without starting capture: `--dry-run`.
 
+Randomize the interface MAC for the capture and restore it afterwards: `--random-mac`.
+
 ### convert
 
 ```bash
@@ -108,7 +110,8 @@ The wordlist is not included in this repository. Use the Kali wordlists (`/usr/s
 
 ## Limitations
 
-- `systemd` is required: without `systemctl` the `capture` command fails.
+- `scan` requires NetworkManager; falls back to `iw scan` if `nmcli` is unavailable.
+- `capture` stops services via `systemctl`; without systemd services are not stopped automatically.
 - Active `NetworkManager` and `wpa_supplicant` are stopped during `capture`.
 - If the network is held by `iwd` / `connman` / `dhcpcd`, `hcxdumptool` may fail with `interface busy`. `iwd` and `connman` are checked and warned about but not stopped; `dhcpcd` is not checked.
 - `convert` does not overwrite an existing output file.

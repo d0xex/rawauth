@@ -480,8 +480,63 @@ def scan_networks(rescan: bool = True) -> List[Network]:
         )
         result = run_command(cmd[:-2], check=False)
     if result.returncode != 0:
-        hint = ""
         stderr_lower = (result.stderr or "").lower()
+        interfaces = get_wifi_interfaces()
+        iw_iface = interfaces[0]["iface"] if interfaces else None
+        if iw_iface is not None:
+            log_info(f"nmcli unavailable; using iw scan on {iw_iface}.")
+            iw_result = run_command(
+                ["iw", "dev", iw_iface, "scan"], check=False
+            )
+            if iw_result.returncode == 0:
+                iw_networks: List[Network] = []
+                current: Optional[Dict[str, object]] = None
+                for raw_line in iw_result.stdout.splitlines():
+                    line = raw_line.strip()
+                    bss_match = re.match(
+                        r"^BSS\s+([0-9a-fA-F:]{17})", line
+                    )
+                    if bss_match:
+                        if current is not None:
+                            iw_networks.append(current)
+                        current = {
+                            "ssid": "",
+                            "bssid": bss_match.group(1).lower(),
+                            "channel": "?",
+                            "signal": 0,
+                            "security": "open",
+                        }
+                        continue
+                    if current is None:
+                        continue
+                    if line.startswith("SSID:"):
+                        current["ssid"] = line.split(":", 1)[1].strip()
+                    elif "DS Parameter set: channel" in line:
+                        channel_match = re.search(r"channel\s+(\d+)", line)
+                        if channel_match:
+                            current["channel"] = channel_match.group(1)
+                    elif line.startswith("signal:"):
+                        signal_match = re.search(
+                            r"signal:\s*(-?\d+(?:\.\d+)?)\s*dBm", line
+                        )
+                        if signal_match:
+                            dbm = float(signal_match.group(1))
+                            current["signal"] = max(
+                                0, min(100, int(2 * (dbm + 100)))
+                            )
+                    elif line.startswith("RSN:"):
+                        current["security"] = "WPA2"
+                    elif line.startswith("WPA:"):
+                        if current["security"] != "WPA2":
+                            current["security"] = "WPA"
+                if current is not None:
+                    iw_networks.append(current)
+                if iw_networks:
+                    iw_networks.sort(
+                        key=lambda item: int(item["signal"]), reverse=True
+                    )
+                    return iw_networks
+        hint = ""
         if "radio" in stderr_lower or "disabled" in stderr_lower:
             hint = "\n    Hint: enable Wi-Fi with 'nmcli radio wifi on'."
         raise AuditError(
@@ -642,17 +697,35 @@ def _is_service_active(service: str) -> bool:
 def stop_network_services() -> List[str]:
     """Stop active NetworkManager/wpa_supplicant; return what was stopped."""
     stopped: List[str] = []
+    has_systemctl = shutil.which("systemctl") is not None
+    has_service = shutil.which("service") is not None
 
     for service in (SERVICE_NETWORK_MANAGER, SERVICE_WPA_SUPPLICANT):
-        if not _is_service_active(service):
+        if has_systemctl and not _is_service_active(service):
             log_info(f"Service {service} is not active - skipping stop.")
             continue
 
         log_info(f"Stopping {service} ...")
-        result = run_command(["systemctl", "stop", service], check=False)
+        if has_systemctl:
+            result = run_command(["systemctl", "stop", service], check=False)
+        elif has_service:
+            result = run_command(["service", service, "stop"], check=False)
+        else:
+            log_warn(
+                f"Neither systemctl nor service found; skipping {service}."
+            )
+            continue
         if result.returncode != 0:
             details = (result.stderr or result.stdout).strip()
-            log_error(f"Failed to stop {service}: {details or 'unknown error'}")
+            if has_systemctl and has_service:
+                fallback = run_command(
+                    ["service", service, "stop"], check=False
+                )
+                if fallback.returncode == 0:
+                    stopped.append(service)
+                    log_ok(f"Service {service} stopped.")
+                    continue
+            log_warn(f"Failed to stop {service}: {details or 'unknown error'}")
             continue
         stopped.append(service)
         log_ok(f"Service {service} stopped.")
@@ -671,23 +744,43 @@ def start_network_services(services: Sequence[str]) -> None:
     if not services:
         return
 
+    has_systemctl = shutil.which("systemctl") is not None
+    has_service = shutil.which("service") is not None
     log_info("Restoring network services...")
     for service in reversed(list(services)):
-        result = run_command(["systemctl", "start", service], check=False)
+        if has_systemctl:
+            result = run_command(["systemctl", "start", service], check=False)
+        elif has_service:
+            result = run_command(["service", service, "start"], check=False)
+        else:
+            log_warn(
+                f"Neither systemctl nor service found; skipping {service}."
+            )
+            continue
         if result.returncode != 0:
             details = (result.stderr or result.stdout).strip()
-            log_error(f"Failed to start {service}: {details or 'unknown error'}")
+            if has_systemctl and has_service:
+                fallback = run_command(
+                    ["service", service, "start"], check=False
+                )
+                if fallback.returncode == 0:
+                    log_ok(f"Service {service} started.")
+                    continue
+            log_warn(f"Failed to start {service}: {details or 'unknown error'}")
         else:
             log_ok(f"Service {service} started.")
 
     # Give NetworkManager time to bring up the connection and check the state.
     time.sleep(2)
-    for service in services:
-        if _is_service_active(service):
-            log_ok(f"{service}: active")
-        else:
-            log_warn(f"{service} did not reach the active state - check "
-                     f"manually: systemctl status {service}")
+    if has_systemctl:
+        for service in services:
+            if _is_service_active(service):
+                log_ok(f"{service}: active")
+            else:
+                log_warn(f"{service} did not reach the active state - check "
+                         f"manually: systemctl status {service}")
+    else:
+        log_warn("systemctl not found; cannot verify service state.")
 
 
 # Capture (hcxdumptool)
@@ -860,8 +953,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
     Channels on 7+ need a band suffix (6a/36b).
     """
     if shutil.which("systemctl") is None:
-        raise AuditError(
-            "systemctl not found. capture requires a systemd-based system."
+        log_warn(
+            "systemctl not found; automatic stop/start of NetworkManager/"
+            "wpa_supplicant is skipped. If hcxdumptool fails with "
+            "'interface busy', stop the network manager manually."
         )
 
     iface = pick_interface(args.interface)
@@ -888,11 +983,19 @@ def cmd_capture(args: argparse.Namespace) -> int:
         found_channel, target_frequency = lookup_bssid_details(bssid)
         if found_channel is not None:
             if channel is None:
-                channel = found_channel
-                log_ok(
-                    f"Channel not specified, found in the nmcli cache: {channel} "
-                    f"({target_frequency or '?'} MHz) for {bssid}."
-                )
+                if getattr(args, "use_cached_channel", False):
+                    channel = found_channel
+                    log_ok(
+                        f"Channel not specified, using cached channel "
+                        f"{channel} ({target_frequency or '?'} MHz) "
+                        f"for {bssid}."
+                    )
+                else:
+                    log_info(
+                        f"nmcli cache reports channel {found_channel} for "
+                        f"{bssid}; not pinning -c, letting hcxdumptool hop "
+                        "channels"
+                    )
             elif found_channel != channel:
                 log_warn(
                     f"Channel {channel} specified, but nmcli sees {bssid} "
@@ -905,6 +1008,8 @@ def cmd_capture(args: argparse.Namespace) -> int:
     stopped_services: List[str] = []
     interrupted = False
     sigterm_received = False
+    mac_changed = False
+    original_mac = ""
     duration: int = args.duration
     prev_handler = signal.getsignal(signal.SIGTERM)
 
@@ -956,15 +1061,45 @@ def cmd_capture(args: argparse.Namespace) -> int:
                     "Run: sudo rfkill unblock wifi"
                 )
 
-        for svc in ("iwd", "connman"):
-            if _is_service_active(svc):
-                log_warn(
-                    f"Service {svc} is active. rawauth only stops "
-                    "NetworkManager and wpa_supplicant; hcxdumptool may fail "
-                    "with 'interface busy'."
-                )
+        if shutil.which("systemctl") is not None:
+            for svc in ("iwd", "connman"):
+                if _is_service_active(svc):
+                    log_warn(
+                        f"Service {svc} is active. rawauth only stops "
+                        "NetworkManager and wpa_supplicant; hcxdumptool may "
+                        "fail with 'interface busy'."
+                    )
 
         stopped_services = stop_network_services()
+
+        if args.random_mac and not args.dry_run:
+            if shutil.which("ip") is None:
+                log_warn("ip not found; --random-mac skipped")
+            else:
+                original_mac = read_sysfs_text(
+                    Path("/sys/class/net") / iface / "address"
+                )
+                if original_mac:
+                    mac_bytes = bytearray(os.urandom(6))
+                    mac_bytes[0] = (mac_bytes[0] & 0xfe) | 0x02
+                    random_mac = ":".join(
+                        f"{byte:02x}" for byte in mac_bytes
+                    )
+                    run_command(
+                        ["ip", "link", "set", "dev", iface, "down"],
+                        check=False,
+                    )
+                    run_command(
+                        ["ip", "link", "set", "dev", iface, "address",
+                         random_mac],
+                        check=False,
+                    )
+                    mac_changed = True
+                    log_info(f"Changed MAC of {iface} to {random_mac}.")
+                else:
+                    log_warn(
+                        f"Could not read MAC of {iface}; --random-mac skipped"
+                    )
 
         log_info("Starting: " + " ".join(command))
         if channel is None:
@@ -1025,6 +1160,26 @@ def cmd_capture(args: argparse.Namespace) -> int:
                         process.stdout.close()
                 except OSError:
                     pass
+            if mac_changed and original_mac:
+                down_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "down"], check=False
+                )
+                address_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "address",
+                     original_mac],
+                    check=False,
+                )
+                up_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "up"], check=False
+                )
+                if (down_result.returncode != 0
+                        or address_result.returncode != 0
+                        or up_result.returncode != 0):
+                    log_warn(
+                        f"Failed to restore MAC {original_mac} on {iface}."
+                    )
+                else:
+                    log_ok(f"Restored MAC of {iface} to {original_mac}.")
             for temp_path in temp_files:
                 try:
                     os.unlink(temp_path)
@@ -1336,6 +1491,14 @@ def build_parser() -> argparse.ArgumentParser:
     capture_parser.add_argument(
         "--dry-run", action="store_true",
         help="show the hcxdumptool command and exit without stopping services"
+    )
+    capture_parser.add_argument(
+        "--use-cached-channel", action="store_true",
+        help="pin the nmcli cached channel when --channel is omitted"
+    )
+    capture_parser.add_argument(
+        "--random-mac", action="store_true",
+        help="randomize interface MAC before capture and restore after"
     )
     capture_parser.set_defaults(func=cmd_capture)
 

@@ -88,6 +88,8 @@ sudo rawauth capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 
 Проверить команду без остановки служб и без запуска захвата: `--dry-run`.
 
+Случайный MAC интерфейса на время захвата с восстановлением после: `--random-mac`.
+
 ### convert
 
 ```bash
@@ -108,7 +110,8 @@ hashcat -m 22000 capture.hc22000 /path/to/wordlist.txt
 
 ## Ограничения
 
-- `systemd` обязателен: без `systemctl` команда `capture` завершится ошибкой.
+- `scan` требует NetworkManager; при недоступном `nmcli` используется fallback на `iw scan`.
+- `capture` останавливает службы через `systemctl`; без systemd службы автоматически не останавливаются.
 - На время `capture` останавливаются активные `NetworkManager` и `wpa_supplicant`.
 - Если сеть удерживает `iwd` / `connman` / `dhcpcd`, `hcxdumptool` может упасть с `interface busy`. `iwd` и `connman` скрипт проверяет и предупреждает, но не останавливает; `dhcpcd` не проверяется.
 - `convert` не перезаписывает существующий выходной файл.
