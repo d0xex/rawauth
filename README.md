@@ -102,6 +102,14 @@ sudo rawauth convert --input capture.pcapng --output capture.hc22000
 
 The output is `.hc22000` with `WPA*01*` (PMKID) and `WPA*02*` (EAPOL) lines.
 
+Keep only authorized EAPOL pairs (via `hcxhashtool --authorized`):
+
+```bash
+sudo rawauth convert --input capture.pcapng --output capture.hc22000 --authorized-only
+```
+
+If `hcxhashtool` is missing, the flag is skipped with a warning and the unfiltered output is kept.
+
 ## Brute
 
 ```bash

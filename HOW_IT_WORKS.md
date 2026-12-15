@@ -337,6 +337,12 @@ then examines the produced file itself:
   set cannot be attacked and the pcapng should be checked.
 - Success prints the `hashcat -m 22000 <file> <wordlist>` hint.
 
+With `--authorized-only`, rawauth runs `hcxhashtool --authorized` on the
+produced file. The filtered result replaces the output only when hcxhashtool
+succeeds and the result is non-empty; otherwise a warning is printed and the
+unfiltered file is kept. If hcxhashtool is not installed, the flag is skipped
+with a warning.
+
 `-m 22000` accepts both prefixes in one file, so a single wordlist run covers
 PMKID and EAPOL entries. Each wordlist line is tried as a passphrase; the mode
 derives PMK and PTK and compares the MIC or PMKID. A PMKID entry is cheaper per

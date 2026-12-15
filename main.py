@@ -1319,6 +1319,49 @@ def cmd_convert(args: argparse.Namespace) -> int:
             "found in the pcapng."
         )
 
+    if args.authorized_only:
+        if shutil.which("hcxhashtool") is None:
+            log_warn("hcxhashtool not found; --authorized-only skipped")
+        else:
+            file_descriptor, temp_name = tempfile.mkstemp(
+                prefix=f"{output_path.name}.authorized-",
+                dir=str(output_path.parent),
+            )
+            os.close(file_descriptor)
+            temp_path = Path(temp_name)
+            # hcxhashtool refuses to overwrite an existing output file.
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            log_info("Filtering authorized EAPOL pairs via hcxhashtool ...")
+            filter_result = run_command(
+                [
+                    "hcxhashtool", "-i", str(output_path),
+                    "--authorized", "-o", str(temp_path),
+                ],
+                check=False,
+            )
+            if (filter_result.returncode == 0
+                    and temp_path.is_file()
+                    and temp_path.stat().st_size > 0):
+                os.replace(temp_path, output_path)
+                size = output_path.stat().st_size
+                log_ok(f"Filtered to authorized EAPOL pairs: {output_path}")
+            else:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+                details = (
+                    filter_result.stderr or filter_result.stdout or ""
+                ).strip()
+                log_warn(
+                    "hcxhashtool --authorized failed or produced an empty "
+                    "file; keeping the unfiltered output"
+                    + (f": {details}" if details else ".")
+                )
+
     pmkid_total, eapol_total = count_hashes_in_file(output_path)
     tool_pmkid = _extract_count(combined, r"PMKID[^\n]*?:\s*(\d+)")
     tool_eapol = _extract_count(combined, r"EAPOL[^\n]*?:\s*(\d+)")
@@ -1533,6 +1576,11 @@ def build_parser() -> argparse.ArgumentParser:
     convert_parser.add_argument(
         "--output", "-o", metavar="FILE.hc22000", required=True,
         help="output hashcat 22000 file"
+    )
+    convert_parser.add_argument(
+        "--authorized-only", action="store_true",
+        help="filter the output to authorized EAPOL pairs only "
+             "(via hcxhashtool --authorized)"
     )
     convert_parser.set_defaults(func=cmd_convert)
 
