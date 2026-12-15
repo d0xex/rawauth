@@ -10,6 +10,8 @@ Use this tool only on your own networks or on networks for which you have writte
 Capturing a WPA handshake/PMKID without permission may violate the laws of your country.
 The author is not responsible for any misuse.
 
+For architecture, capture flow and failure modes see [HOW_IT_WORKS.md](HOW_IT_WORKS.md) ([RU](HOW_IT_WORKS.ru.md)).
+
 ## Requirements
 
 - Linux with systemd (for `systemctl`).
@@ -130,3 +132,5 @@ On failure artifacts (logs, capture, `.hc22000`) are kept in `/tmp/rawauth-e2e.*
 
 If the test was killed (kill -9) and leftovers remain (module, temp files):
 `sudo ./tests/e2e_hwsim.sh --cleanup`.
+
+See [HOW_IT_WORKS.md](HOW_IT_WORKS.md) ([RU](HOW_IT_WORKS.ru.md)) for pipeline and capture flow details.

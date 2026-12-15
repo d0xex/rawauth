@@ -10,6 +10,8 @@
 Захват WPA handshake/PMKID без разрешения может нарушать законодательство вашей страны.
 Автор кода не несёт ответственности за неправомерное использование.
 
+Архитектура, capture flow и failure modes — см. [HOW_IT_WORKS.ru.md](HOW_IT_WORKS.ru.md) ([EN](HOW_IT_WORKS.md)).
+
 ## Требования
 
 - Linux с systemd (для `systemctl`).
@@ -130,3 +132,5 @@ End-to-end тест на `mac80211_hwsim` (виртуальный Wi-Fi). Реа
 
 Если тест был убит (kill -9) и остались артефакты/модуль:
 `sudo ./tests/e2e_hwsim.sh --cleanup`.
+
+См. [HOW_IT_WORKS.ru.md](HOW_IT_WORKS.ru.md) ([EN](HOW_IT_WORKS.md)) — схема pipeline и capture flow.
