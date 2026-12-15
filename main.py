@@ -929,7 +929,8 @@ def prepare_target_filter(
             capture_output=True,
         )
         if compile_result.returncode != 0 or not compile_result.stdout.strip():
-            details = (compile_result.stderr or compile_result.stdout).strip()
+            raw = compile_result.stderr or compile_result.stdout
+            details = raw.decode("utf-8", errors="replace").strip()
             raise AuditError(
                 "Не удалось скомпилировать BPF-фильтр через "
                 f"'hcxdumptool --bpfc': {details or 'пустой ответ'}"
@@ -1053,7 +1054,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
         raise AuditError(f"Некорректный канал: {channel} (допустимо 1..233).")
 
     output = Path(args.output).expanduser()
-    if output.exists():
+    if output.exists() and not args.dry_run:
         raise AuditError(
             f"Файл уже существует: {output}. Удалите его или выберите другое имя "
             "(например, с меткой времени)."
@@ -1083,17 +1084,17 @@ def cmd_capture(args: argparse.Namespace) -> int:
     reader: Optional[threading.Thread] = None
     stopped_services: List[str] = []
     interrupted = False
+    sigterm_received = False
     duration: int = args.duration
     prev_handler = signal.getsignal(signal.SIGTERM)
 
     def _handle_sigterm(signum: int, frame: object) -> None:
-        raise KeyboardInterrupt
+        nonlocal sigterm_received
+        sigterm_received = True
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
     try:
-        stopped_services = stop_network_services()
-
         major, help_text = get_hcxdumptool_capabilities()
         if major:
             log_info(f"Обнаружен hcxdumptool {major}.x.")
@@ -1117,10 +1118,41 @@ def cmd_capture(args: argparse.Namespace) -> int:
             command.extend(["-c", channel_argument])
         command.extend(filter_args)
 
+        if args.dry_run:
+            log_info("Dry-run. Команда: " + " ".join(command))
+            return 0
+
+        # Pre-flight проверки выполняются до остановки служб.
+        if not os.access(str(output.parent), os.W_OK):
+            raise AuditError(f"Нет прав на запись в каталог: {output.parent}")
+
+        if shutil.which("rfkill") is not None:
+            rfkill_result = run_command(["rfkill", "list"], check=False)
+            rfkill_output = rfkill_result.stdout or ""
+            if ("Soft blocked: yes" in rfkill_output
+                    or "Hard blocked: yes" in rfkill_output):
+                log_warn(
+                    "Обнаружена блокировка rfkill (Soft/Hard blocked: yes). "
+                    "Выполните: sudo rfkill unblock wifi"
+                )
+
+        for svc in ("iwd", "connman"):
+            if _is_service_active(svc):
+                log_warn(
+                    f"Служба {svc} активна. rawauth останавливает только "
+                    "NetworkManager и wpa_supplicant; hcxdumptool может упасть "
+                    "с 'interface busy'."
+                )
+
+        stopped_services = stop_network_services()
+
         log_info("Запуск: " + " ".join(command))
         if channel is None:
             log_warn("Канал не задан — hcxdumptool будет перебирать каналы, "
                      "захват может занять больше времени.")
+
+        if sigterm_received:
+            raise KeyboardInterrupt
 
         # Для длительного процесса используем Popen: нужен PID, чтобы
         # отправить SIGINT. Все короткие команды идут через run_command()
@@ -1141,6 +1173,10 @@ def cmd_capture(args: argparse.Namespace) -> int:
         log_info(f"Захват до {duration} c. Для досрочной остановки нажмите Ctrl+C.")
         deadline = time.monotonic() + duration
         while process.poll() is None:
+            if sigterm_received:
+                interrupted = True
+                log_warn("Получен SIGTERM — прерываю захват и восстанавливаю сеть...")
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 log_info(f"Время захвата ({duration} c) истекло.")
@@ -1158,24 +1194,28 @@ def cmd_capture(args: argparse.Namespace) -> int:
         interrupted = True
         log_warn("Получен Ctrl+C — прерываю захват и восстанавливаю сеть...")
     finally:
-        # Порядок важен: сначала останавливаем процесс, потом возвращаем сеть.
-        if process is not None:
-            _stop_process(process)
-            if reader is not None:
-                reader.join(timeout=3)
-            try:
-                if process.stdout is not None:
-                    process.stdout.close()
-            except OSError:
-                pass
-        for temp_path in temp_files:
-            try:
-                os.unlink(temp_path)
-            except OSError as exc:
-                log_warn(f"Не удалось удалить временный файл {temp_path}: {exc}")
-        if stopped_services:
-            start_network_services(stopped_services)
-        signal.signal(signal.SIGTERM, prev_handler)
+        # SIGTERM во время cleanup не должен прерывать восстановление.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            # Порядок важен: сначала останавливаем процесс, потом возвращаем сеть.
+            if process is not None:
+                _stop_process(process)
+                if reader is not None:
+                    reader.join(timeout=3)
+                try:
+                    if process.stdout is not None:
+                        process.stdout.close()
+                except OSError:
+                    pass
+            for temp_path in temp_files:
+                try:
+                    os.unlink(temp_path)
+                except OSError as exc:
+                    log_warn(f"Не удалось удалить временный файл {temp_path}: {exc}")
+            if stopped_services:
+                start_network_services(stopped_services)
+        finally:
+            signal.signal(signal.SIGTERM, prev_handler)
 
     if interrupted:
         log_warn("Захват прерван пользователем.")
@@ -1317,6 +1357,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
     if pmkid_total + eapol_total == 0:
         log_warn("В выходном файле нет строк WPA* — проверьте исходный pcapng.")
         return 1
+    log_info(
+        "Проверка пароля:\n"
+        f"    hashcat -m 22000 {output_path} /path/to/wordlist.txt"
+    )
     return 0
 
 
@@ -1488,6 +1532,10 @@ def build_parser() -> argparse.ArgumentParser:
     capture_parser.add_argument(
         "--duration", "-d", type=positive_int, metavar="SEC", default=60,
         help="длительность захвата в секундах (по умолчанию 60)"
+    )
+    capture_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="показать команду hcxdumptool и выйти без остановки служб"
     )
     capture_parser.set_defaults(func=cmd_capture)
 

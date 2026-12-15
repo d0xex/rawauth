@@ -62,6 +62,8 @@ sudo python3 main.py capture --interface wlan0 --bssid AA:BB:CC:DD:EE:FF --chann
 sudo python3 main.py capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 ```
 
+Проверить команду без остановки служб и без запуска захвата: `--dry-run`.
+
 Флаги: `-i` интерфейс, `-b` BSSID, `-c` канал, `-o` файл, `-d` секунды. При hcxdumptool 7+ суффикс `6a`/`36b` подставляется автоматически.
 
 ### convert
@@ -71,6 +73,8 @@ sudo python3 main.py convert --input capture.pcapng --output capture.hc22000
 ```
 
 На выходе `.hc22000` со строками `WPA*01*` (PMKID) и `WPA*02*` (EAPOL).
+
+Полная справка по флагам: `python3 main.py <команда> --help`.
 
 ## Брутфорс
 
@@ -82,6 +86,7 @@ hashcat -m 22000 capture.hc22000 wordlist.txt
 
 - `systemd` обязателен: без `systemctl` команда `capture` завершится ошибкой.
 - На время `capture` останавливаются активные `NetworkManager` и `wpa_supplicant`.
-- При другом менеджере сети (`iwd`/`connman`) захват может упасть.
-- При `SIGTERM` во время восстановления служб часть служб может не подняться — поднимите вручную.
+- Если сеть удерживает `iwd` / `connman` / `dhcpcd`, `hcxdumptool` может
+  упасть с `interface busy`. `iwd` и `connman` скрипт проверяет и
+  предупреждает, но не останавливает; `dhcpcd` не проверяется.
 - `convert` не перезаписывает существующий выходной файл.
