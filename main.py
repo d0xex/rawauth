@@ -1,37 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Wi-Fi security audit CLI for Linux.
+Wi-Fi security audit CLI wrapping hcxdumptool and hcxpcapngtool.
 
-===========================================================================
-  WARNING
-  Use this tool ONLY on your own networks or on networks for which you
-  have WRITTEN permission from the owner. Capturing a WPA handshake /
-  PMKID without permission may violate the laws of your country. The
-  author is not responsible for any misuse.
-===========================================================================
+Use only on your own networks or on networks for which you have written
+permission from the owner. Capturing a WPA handshake/PMKID without
+permission may violate the law. The author is not responsible for misuse.
 
-The tool is a wrapper around system utilities:
-  * nmcli / iw          - interfaces, air scanning, IP addresses;
-  * lspci / lsusb       - Wi-Fi adapter model detection;
-  * hcxdumptool         - WPA handshake / PMKID capture (pcapng);
-  * hcxpcapngtool       - pcapng to hashcat 22000 conversion.
+systemd is needed only for capture; NetworkManager and wpa_supplicant are
+stopped if active. hcxdumptool must support --filterlist_ap (6.3.x) or
+--bpfc/--bpf (7+); hcxpcapngtool comes from hcxtools.
 
-Assumes:
-  * hcxdumptool >= 6.3.0: both syntax branches are supported -
-    6.3.x (--filterlist_ap/--filtermode) and 7.x/8.x (--bpfc/--bpf,
-    channel with a band suffix 6a/36b); the version is detected by code;
-  * hcxtools   >= 6.3.0 (hcxpcapngtool);
-  * NetworkManager + systemd (to temporarily stop services during
-    capture).
-
-Run as root only (or via sudo):
-    sudo python3 main.py info
-    sudo python3 main.py scan
-    sudo python3 main.py ip
-    sudo python3 main.py capture --interface wlan0 --bssid AA:BB:CC:DD:EE:FF \
-        --channel 6 --output capture.pcapng --duration 60
-    sudo python3 main.py convert --input capture.pcapng --output capture.hc22000
+Run with sudo, for example:
+    sudo python3 main.py capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o out.pcapng -d 60
 
 Standard library only, Python 3.8+.
 """
@@ -51,12 +32,9 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-# ---------------------------------------------------------------------------
 # Constants
-# ---------------------------------------------------------------------------
 
-# Utilities checked on every run (spec requirement).
-# Format: (command name, package name for the hint).
+# Utilities checked on every run.
 REQUIRED_TOOLS: Tuple[Tuple[str, str], ...] = (
     ("nmcli", "network-manager (Debian/Ubuntu) / NetworkManager (Fedora/RHEL)"),
     ("iw", "iw"),
@@ -80,32 +58,24 @@ SERVICE_WPA_SUPPLICANT = "wpa_supplicant"
 # Type describing a single network obtained during scanning.
 Network = Dict[str, object]
 
-# ---------------------------------------------------------------------------
-# Logging and errors
-# ---------------------------------------------------------------------------
-
 
 class AuditError(Exception):
     """Audit execution error to show to the user."""
 
 
 def log_info(message: str) -> None:
-    """Print an informational message with the [*] prefix."""
     print(f"[*] {message}", flush=True)
 
 
 def log_ok(message: str) -> None:
-    """Print a success message with the [+] prefix."""
     print(f"[+] {message}", flush=True)
 
 
 def log_warn(message: str) -> None:
-    """Print a warning with the [!] prefix to stderr."""
     print(f"[!] {message}", file=sys.stderr, flush=True)
 
 
 def log_error(message: str) -> None:
-    """Print an error message with the [-] prefix to stderr."""
     print(f"[-] {message}", file=sys.stderr, flush=True)
 
 
@@ -117,9 +87,7 @@ def cli_invocation() -> str:
     return f"python3 {name}"
 
 
-# ---------------------------------------------------------------------------
 # subprocess wrapper
-# ---------------------------------------------------------------------------
 
 
 def run_command(
@@ -127,14 +95,9 @@ def run_command(
     check: bool = True,
     timeout: Optional[int] = None,
 ) -> subprocess.CompletedProcess:
-    """
-    Run an external command without a shell and return CompletedProcess.
+    """Run an external command without a shell.
 
-    :param cmd: list of command arguments (shell=True is not used).
-    :param check: if True, a non-zero returncode raises AuditError.
-    :param timeout: timeout in seconds (None - no timeout).
-    :raises AuditError: if the command is not found, fails, or misses
-        the timeout.
+    With check=True a non-zero returncode raises AuditError.
     """
     printable = " ".join(cmd)
     try:
@@ -185,21 +148,13 @@ def check_prerequisites() -> None:
            + ", ".join(tool for tool, _ in REQUIRED_TOOLS))
 
 
-# ---------------------------------------------------------------------------
 # nmcli parsing
-# ---------------------------------------------------------------------------
 
 
 def split_nmcli_line(line: str) -> List[str]:
-    """
-    Split a line of nmcli terse output by colons, respecting escaping.
+    """Split nmcli -t output by unescaped colons.
 
-    nmcli in -t mode escapes ':' and '\\' with a backslash. For example,
-    BSSID is printed as ``AA\\:BB\\:CC\\:DD\\:EE\\:FF``. The function
-    correctly removes escaping and does not split such fields.
-
-    :param line: one line of ``nmcli -t`` output.
-    :return: list of fields without escaping backslashes.
+    nmcli escapes ':' and '\\' with a backslash; such fields must not split.
     """
     fields: List[str] = []
     buffer: List[str] = []
@@ -226,12 +181,9 @@ def split_nmcli_line(line: str) -> List[str]:
 
 
 def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
-    """
-    Get device states from NetworkManager.
+    """Return device -> {"type", "state", "connection"} from NetworkManager.
 
-    :return: ``device -> {"type": ..., "state": ..., "connection": ...}`` dict.
-        If nmcli is unavailable or fails, an empty dict is returned (the
-        reason is logged).
+    An empty dict is returned if nmcli fails.
     """
     result = run_command(
         ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
@@ -259,18 +211,11 @@ def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
     return states
 
 
-# ---------------------------------------------------------------------------
 # Wi-Fi interfaces
-# ---------------------------------------------------------------------------
 
 
 def parse_iw_dev(output: str) -> List[Dict[str, str]]:
-    """
-    Parse ``iw dev`` output.
-
-    :param output: stdout of the ``iw dev`` command.
-    :return: list of dicts with iface, type, mac, channel keys.
-    """
+    """Parse ``iw dev`` output into iface/type/mac/channel dicts."""
     interfaces: List[Dict[str, str]] = []
     current: Optional[Dict[str, str]] = None
 
@@ -315,14 +260,7 @@ def is_wireless_interface(iface: str) -> bool:
 
 
 def get_wifi_interfaces() -> List[Dict[str, str]]:
-    """
-    Get the list of Wi-Fi interfaces.
-
-    The primary source is ``iw dev``; on failure sysfs is used
-    (``/sys/class/net/*/wireless`` or ``phy80211``), then nmcli.
-
-    :return: list of dicts with iface, type, mac, channel keys.
-    """
+    """Return Wi-Fi interfaces, falling back from ``iw dev`` to sysfs then nmcli."""
     result = run_command(["iw", "dev"], check=False)
     if result.returncode == 0:
         interfaces = parse_iw_dev(result.stdout)
@@ -366,13 +304,7 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
 
 
 def pick_interface(preferred: Optional[str]) -> str:
-    """
-    Pick a Wi-Fi interface: user-specified or the first found.
-
-    :param preferred: interface name from arguments (may be None).
-    :raises AuditError: if the interface does not exist or no wireless
-        interface is found.
-    """
+    """Pick the given Wi-Fi interface or the first one found."""
     if preferred:
         if not (Path("/sys/class/net") / preferred).exists():
             raise AuditError(f"Interface not found: {preferred}")
@@ -402,13 +334,10 @@ def get_default_route_interface() -> Optional[str]:
     return match.group(1) if match else None
 
 
-# ---------------------------------------------------------------------------
 # Adapter model detection
-# ---------------------------------------------------------------------------
 
 
 def read_sysfs_text(path: Path) -> str:
-    """Read a small sysfs file, return an empty string on error."""
     try:
         return path.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -416,7 +345,6 @@ def read_sysfs_text(path: Path) -> str:
 
 
 def _driver_name(device_dir: Path) -> str:
-    """Get the driver name from the device/driver sysfs link."""
     driver_link = device_dir / "driver"
     try:
         if driver_link.exists():
@@ -427,15 +355,7 @@ def _driver_name(device_dir: Path) -> str:
 
 
 def get_adapter_info(iface: str) -> Dict[str, str]:
-    """
-    Detect the model, driver and bus of the Wi-Fi adapter.
-
-    For PCI devices ``lspci -nnk -s <slot>`` is used, for USB -
-    sysfs data and ``lsusb -s <bus>:<dev>``.
-
-    :param iface: network interface name (for example, wlan0).
-    :return: dict with iface, model, driver, bus, ids keys.
-    """
+    """Detect model, driver and bus; PCI uses lspci, USB uses sysfs and lsusb."""
     info: Dict[str, str] = {
         "iface": iface,
         "model": "unknown",
@@ -455,7 +375,7 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
 
     info["driver"] = _driver_name(device_link)
 
-    # --- PCI / PCIe --------------------------------------------------------
+    # PCI / PCIe
     pci_slots = [part for part in device_dir.parts if PCI_SLOT_RE.match(part)]
     if pci_slots:
         slot = pci_slots[-1]
@@ -484,9 +404,7 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
                 info["driver"] = driver_match.group(1)
         return info
 
-    # --- USB ---------------------------------------------------------------
-    # Walk up from the interface directory (1-3:1.0) to the device
-    # directory (1-3) containing idVendor / idProduct / busnum / devnum.
+    # Walk up to the USB device node holding idVendor/idProduct.
     current = device_dir
     usb_device: Optional[Path] = None
     for _ in range(6):
@@ -509,7 +427,7 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
             else "USB"
         )
 
-        # sysfs gives basic strings, lsusb gives a human-readable name from usb.ids.
+        # sysfs gives basic strings; lsusb adds names from usb.ids.
         manufacturer = read_sysfs_text(usb_device / "manufacturer")
         product = read_sysfs_text(usb_device / "product")
         fallback = " ".join(part for part in (manufacturer, product) if part)
@@ -531,26 +449,17 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
                 info["ids"] = match.group(1).lower()
         return info
 
-    # --- Other (SDIO, virtio, etc.) -------------------------------------
+    # Other buses (SDIO, virtio, etc.).
     if "usb" in device_dir.parts:
         info["bus"] = "USB (model not detected)"
     return info
 
 
-# ---------------------------------------------------------------------------
 # Network scanning
-# ---------------------------------------------------------------------------
 
 
 def scan_networks(rescan: bool = True) -> List[Network]:
-    """
-    Scan the air via nmcli and return a list of networks.
-
-    :param rescan: request a fresh scan (--rescan yes).
-    :return: list of dicts with ssid, bssid, channel, signal,
-        security keys; sorted by descending signal.
-    :raises AuditError: if nmcli could not get the network list.
-    """
+    """Scan via nmcli and return networks sorted by descending signal."""
     cmd = [
         "nmcli",
         "-t",
@@ -654,15 +563,7 @@ def print_network_table(networks: List[Network]) -> None:
 
 
 def lookup_bssid_details(bssid: str) -> Tuple[Optional[int], Optional[int]]:
-    """
-    Find the AP channel and frequency by BSSID in the nmcli cache.
-
-    No new scan is started: the already collected NetworkManager
-    cache is used (so the function must be called BEFORE stopping NM).
-
-    :param bssid: normalized MAC in AA:BB:CC:DD:EE:FF form.
-    :return: (channel, frequency in MHz); None for unknown values.
-    """
+    """Find AP channel/frequency by BSSID in the nmcli cache (no new scan)."""
     result = run_command(
         ["nmcli", "-t", "-f", "BSSID,CHAN,FREQ", "device", "wifi", "list"],
         check=False,
@@ -687,21 +588,11 @@ def lookup_bssid_details(bssid: str) -> Tuple[Optional[int], Optional[int]]:
     return None, None
 
 
-# ---------------------------------------------------------------------------
 # Interface and gateway IP addresses
-# ---------------------------------------------------------------------------
 
 
 def get_ip_info(iface: str) -> Tuple[List[str], str]:
-    """
-    Get the IPv4 addresses of the interface and the gateway address.
-
-    nmcli is used first; if it is unavailable/not configured -
-    fallback to ``ip addr`` and ``ip route``.
-
-    :param iface: interface name.
-    :return: (list of addresses like "192.168.1.5/24", gateway or "").
-    """
+    """Return IPv4 addresses and the gateway, falling back from nmcli to ip."""
     addresses: List[str] = []
     gateway = ""
 
@@ -740,24 +631,16 @@ def get_ip_info(iface: str) -> Tuple[List[str], str]:
     return addresses, gateway
 
 
-# ---------------------------------------------------------------------------
 # Service management during capture
-# ---------------------------------------------------------------------------
 
 
 def _is_service_active(service: str) -> bool:
-    """Check whether a systemd service is active."""
     result = run_command(["systemctl", "is-active", service], check=False)
     return result.stdout.strip() == "active"
 
 
 def stop_network_services() -> List[str]:
-    """
-    Stop NetworkManager and wpa_supplicant to free the adapter.
-
-    :return: list of services that were actually stopped
-        (these are the ones to start back).
-    """
+    """Stop active NetworkManager/wpa_supplicant; return what was stopped."""
     stopped: List[str] = []
 
     for service in (SERVICE_NETWORK_MANAGER, SERVICE_WPA_SUPPLICANT):
@@ -784,11 +667,7 @@ def stop_network_services() -> List[str]:
 
 
 def start_network_services(services: Sequence[str]) -> None:
-    """
-    Start back the services stopped before capture.
-
-    :param services: list of service names (in stop order).
-    """
+    """Start back services stopped before capture."""
     if not services:
         return
 
@@ -811,22 +690,11 @@ def start_network_services(services: Sequence[str]) -> None:
                      f"manually: systemctl status {service}")
 
 
-# ---------------------------------------------------------------------------
 # Capture (hcxdumptool)
-# ---------------------------------------------------------------------------
 
 
 def get_hcxdumptool_capabilities() -> Tuple[int, str]:
-    """
-    Detect the hcxdumptool major version and get the help text.
-
-    The version matters because the syntax differs greatly:
-      * 6.3.x: ``--filterlist_ap`` + ``--filtermode=2``, channel ``-c 6``;
-      * 7.x:   filtering via ``--bpfc``/``--bpf``, channel ``-c 6a``/``36b``.
-
-    :return: (major_version, help_text). major_version == 0 if the version
-        could not be determined.
-    """
+    """Return (major version, help text); major is 0 if undetectable."""
     version_result = run_command(["hcxdumptool", "--version"], check=False)
     help_result = run_command(["hcxdumptool", "-h"], check=False)
 
@@ -853,18 +721,9 @@ def format_hcxdumptool_channel(
     frequency_mhz: Optional[int],
     major: int,
 ) -> str:
-    """
-    Format the channel for the ``-c`` flag based on the hcxdumptool version.
+    """Format the ``-c`` value; 7+ needs a band suffix such as 6a/36b.
 
-    hcxdumptool 7.x requires a band suffix: ``6a`` (2.4 GHz),
-    ``36b`` (5 GHz), ``5c`` (6 GHz), ``2d`` (60 GHz). Without a suffix
-    version 7.x does not recognize the channel. Version 6.x takes a number.
-
-    :param channel: channel number.
-    :param frequency_mhz: frequency from nmcli (if known) - helps
-        determine the band for 6 GHz unambiguously.
-    :param major: hcxdumptool major version.
-    :return: string for ``-c``.
+    Version 6.x takes a plain channel number.
     """
     if major < 7:
         return str(channel)
@@ -880,8 +739,7 @@ def format_hcxdumptool_channel(
         elif frequency_mhz >= 45000:
             band = "d"
     else:
-        # Heuristic if the frequency is unknown (6 GHz channels overlap
-        # in numbers with 2.4/5 GHz, so an inaccuracy is possible).
+        # Without a frequency, guess the band from the channel number.
         if channel <= 14:
             band = "a"
         elif 32 <= channel <= 196:
@@ -897,28 +755,14 @@ def prepare_target_filter(
     major: int,
     temp_files: List[str],
 ) -> List[str]:
-    """
-    Prepare the hcxdumptool BSSID filter for the current tool version.
+    """Build the BSSID filter for hcxdumptool.
 
-    * hcxdumptool 6.3.x: ``--filterlist_ap`` is used with a file in
-      hashcat-compatible format (12 hex chars without separators) and
-      ``--filtermode=2`` (target list; mode 1 is a protection list).
-    * hcxdumptool 7.x: ``--filterlist_ap`` was removed. The filter is
-      compiled by hcxdumptool itself: ``--bpfc="wlan addr3 AABBCCDDEEFF"``,
-      the result is saved to a file and passed via ``--bpf=<file>``. This
-      works if hcxdumptool is built with libpcap (``--bpfc`` is in the help).
-
-    :param bssid: normalized MAC AA:BB:CC:DD:EE:FF.
-    :param help_text: output of ``hcxdumptool -h``.
-    :param major: hcxdumptool major version.
-    :param temp_files: list of temporary files for later cleanup
-        (the function appends created files to it).
-    :return: extra command line arguments for hcxdumptool.
-    :raises AuditError: if BSSID filtering is not possible.
+    6.3.x uses --filterlist_ap with a hashcat-format file; 7+ compiles
+    --bpfc into a BPF file passed via --bpf.
     """
     hex_bssid = bssid.replace(":", "")
 
-    # --- hcxdumptool 6.3.x -------------------------------------------------
+    # hcxdumptool 6.3.x
     if major < 7 and "--filterlist_ap" in help_text:
         file_descriptor, filter_path = tempfile.mkstemp(
             prefix="hcxdumptool-filter-", suffix=".txt"
@@ -929,7 +773,7 @@ def prepare_target_filter(
         log_info(f"hcxdumptool 6.x filter: BSSID {bssid} -> {filter_path}")
         return [f"--filterlist_ap={filter_path}", "--filtermode=2"]
 
-    # --- hcxdumptool 7.x ---------------------------------------------------
+    # hcxdumptool 7.x
     if "--bpfc" in help_text:
         compile_result = subprocess.run(
             ["hcxdumptool", f"--bpfc=wlan addr3 {hex_bssid}"],
@@ -963,13 +807,7 @@ def prepare_target_filter(
 
 
 def normalize_bssid(value: str) -> str:
-    """
-    Normalize a MAC address to aa:bb:cc:dd:ee:ff form.
-
-    Accepts colons, hyphens, dots or 12 hex characters in a row.
-
-    :raises AuditError: if there are not 12 hex chars after cleaning.
-    """
+    """Normalize a MAC to aa:bb:cc:dd:ee:ff; accepts 12 hex chars anywhere."""
     cleaned = re.sub(r"[^0-9a-fA-F]", "", value)
     if len(cleaned) != 12:
         raise AuditError(
@@ -979,12 +817,6 @@ def normalize_bssid(value: str) -> str:
 
 
 def _stop_process(process: subprocess.Popen, grace: int = 10) -> None:
-    """
-    Stop the child process gracefully: SIGINT, wait, then SIGKILL.
-
-    :param process: the running hcxdumptool process.
-    :param grace: how many seconds to wait for exit after SIGINT.
-    """
     if process.poll() is not None:
         return
 
@@ -1009,7 +841,6 @@ def _stop_process(process: subprocess.Popen, grace: int = 10) -> None:
 
 
 def _pump_output(process: subprocess.Popen) -> None:
-    """Reader thread: prints hcxdumptool stdout line by line with an indent."""
     if process.stdout is None:
         return
     try:
@@ -1023,28 +854,10 @@ def _pump_output(process: subprocess.Popen) -> None:
 
 
 def cmd_capture(args: argparse.Namespace) -> int:
-    """
-    Capture a WPA handshake / PMKID from the selected network via hcxdumptool.
+    """Capture a WPA handshake/PMKID via hcxdumptool.
 
-    Two syntax branches are supported (detected automatically from
-    ``hcxdumptool --version`` and ``hcxdumptool -h`` output):
-
-    * hcxdumptool 6.3.x:
-        - ``--filterlist_ap=<file>`` - a file with a list of AP MACs
-          in hashcat-compatible format: 12 hex chars without separators,
-          one per line (the format differs in versions < 6.3.0);
-        - ``--filtermode=2`` - use the list as a TARGET list
-          (mode 1 = protection list, i.e. "ignore these APs");
-        - channel: ``-c 6``.
-    * hcxdumptool 7.x/8.x:
-        - ``--filterlist_ap`` and ``--filtermode`` were removed; the filter
-          is set as ``--bpfc="wlan addr3 <MAC>"`` (libpcap compilation) and
-          ``--bpf=<file>`` with a ready BPF;
-        - the channel requires a band suffix: ``6a`` (2.4 GHz), ``36b``
-          (5 GHz), ``5c`` (6 GHz), ``2d`` (60 GHz).
-
-    :param args: capture argparse arguments.
-    :return: process return code.
+    6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
+    Channels on 7+ need a band suffix (6a/36b).
     """
     if shutil.which("systemctl") is None:
         raise AuditError(
@@ -1161,9 +974,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
         if sigterm_received:
             raise KeyboardInterrupt
 
-        # For a long-running process use Popen: the PID is needed to
-        # send SIGINT. All short commands go through run_command()
-        # (subprocess.run with capture_output=True).
+        # Popen is needed to get a PID for SIGINT.
         process = subprocess.Popen(
             command,
             stdout=subprocess.PIPE,
@@ -1248,9 +1059,7 @@ def cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
 # Conversion (hcxpcapngtool)
-# ---------------------------------------------------------------------------
 
 
 def _extract_count(text: str, pattern: str) -> Optional[int]:
@@ -1265,12 +1074,7 @@ def _extract_count(text: str, pattern: str) -> Optional[int]:
 
 
 def count_hashes_in_file(path: Path) -> Tuple[int, int]:
-    """
-    Count hashcat 22000 lines in a file.
-
-    :return: (PMKID count, EAPOL pair count). hashcat 22000 lines
-        start with ``WPA*01*`` (PMKID) or ``WPA*02*`` (EAPOL).
-    """
+    """Return (PMKID, EAPOL) counts of WPA*01*/WPA*02* lines."""
     pmkid = 0
     eapol = 0
     try:
@@ -1286,12 +1090,7 @@ def count_hashes_in_file(path: Path) -> Tuple[int, int]:
 
 
 def cmd_convert(args: argparse.Namespace) -> int:
-    """
-    Convert pcapng to hashcat 22000 via hcxpcapngtool.
-
-    :param args: convert argparse arguments.
-    :return: process return code.
-    """
+    """Convert pcapng to hashcat 22000 via hcxpcapngtool."""
     input_path = Path(args.input).expanduser()
     output_path = Path(args.output).expanduser()
 
@@ -1370,9 +1169,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
 # Subcommands: info / scan / ip
-# ---------------------------------------------------------------------------
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -1469,13 +1266,10 @@ def cmd_ip(args: argparse.Namespace) -> int:
     return 0
 
 
-# ---------------------------------------------------------------------------
 # CLI
-# ---------------------------------------------------------------------------
 
 
 def positive_int(value: str) -> int:
-    """argparse type: an integer greater than zero."""
     try:
         number = int(value)
     except ValueError as exc:
