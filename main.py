@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -55,6 +56,9 @@ DEFAULT_ROUTE_GW_RE = re.compile(r"\bdefault\s+via\s+(\S+)")
 
 SERVICE_NETWORK_MANAGER = "NetworkManager"
 SERVICE_WPA_SUPPLICANT = "wpa_supplicant"
+
+# Resolved absolute paths of required tools populated by check_prerequisites.
+TOOL_PATHS: Dict[str, str] = {}
 
 # Type describing a single network obtained during scanning.
 Network = Dict[str, object]
@@ -132,12 +136,36 @@ def require_root() -> None:
         )
 
 
+def resolve_tool(name: str) -> str:
+    """Return a safe absolute path for an external tool, or raise AuditError."""
+    found = shutil.which(name)
+    if found is None:
+        raise AuditError(f"Utility not found: {name}")
+    tool_path = Path(found).resolve()
+    if not tool_path.is_file():
+        raise AuditError(f"Utility is not a regular file: {tool_path}")
+    if tool_path.stat().st_mode & 0o022:
+        raise AuditError(f"Utility is group/world writable: {tool_path}")
+    for parent in tool_path.parents:
+        try:
+            parent_mode = parent.stat().st_mode
+        except OSError as exc:
+            raise AuditError(f"Cannot stat directory {parent}: {exc}") from exc
+        if parent_mode & 0o002:
+            raise AuditError(
+                f"Utility {name} is in a world-writable directory: {parent}"
+            )
+    return str(tool_path)
+
+
 def check_prerequisites() -> None:
     """Check that all required utilities are present via shutil.which."""
     missing: List[Tuple[str, str]] = []
     for tool, package in REQUIRED_TOOLS:
         if shutil.which(tool) is None:
             missing.append((tool, package))
+        else:
+            TOOL_PATHS[tool] = resolve_tool(tool)
 
     if missing:
         log_error("Required utilities not found:")
@@ -147,6 +175,35 @@ def check_prerequisites() -> None:
 
     log_ok("All required utilities found: "
            + ", ".join(tool for tool, _ in REQUIRED_TOOLS))
+
+
+def audit_log(event: str, **fields: object) -> None:
+    """Append an audit record to /var/log/rawauth/audit.log."""
+    try:
+        log_dir = Path("/var/log/rawauth")
+        log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(log_dir, 0o700)
+        log_path = log_dir / "audit.log"
+        descriptor = os.open(
+            str(log_path),
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+            0o600,
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
+            parts = [
+                datetime.now(timezone.utc).isoformat(),
+                f"uid={os.geteuid()}",
+                f"event={event}",
+            ]
+            for key, value in fields.items():
+                parts.append(f"{key}={value}")
+            handle.write(" ".join(parts) + "\n")
+    except OSError as exc:
+        log_warn(f"Failed to write audit log: {exc}")
 
 
 # nmcli parsing
@@ -254,6 +311,15 @@ def parse_iw_dev(output: str) -> List[Dict[str, str]]:
     return interfaces
 
 
+def validate_iface_name(name: str) -> str:
+    """Validate an interface name to prevent path traversal."""
+    if name in (".", "..") or "/" in name:
+        raise AuditError(f"Invalid interface name: {name!r}")
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", name) is None:
+        raise AuditError(f"Invalid interface name: {name!r}")
+    return name
+
+
 def is_wireless_interface(iface: str) -> bool:
     """Check via sysfs whether the interface is wireless."""
     base = Path("/sys/class/net") / iface
@@ -307,6 +373,7 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
 def pick_interface(preferred: Optional[str]) -> str:
     """Pick the given Wi-Fi interface or the first one found."""
     if preferred:
+        validate_iface_name(preferred)
         if not (Path("/sys/class/net") / preferred).exists():
             raise AuditError(f"Interface not found: {preferred}")
         if not is_wireless_interface(preferred):
@@ -793,8 +860,10 @@ def start_network_services(services: Sequence[str]) -> None:
 
 def get_hcxdumptool_capabilities() -> Tuple[int, str]:
     """Return (major version, help text); major is 0 if undetectable."""
-    version_result = run_command(["hcxdumptool", "--version"], check=False)
-    help_result = run_command(["hcxdumptool", "-h"], check=False)
+    version_result = run_command(
+        [TOOL_PATHS["hcxdumptool"], "--version"], check=False
+    )
+    help_result = run_command([TOOL_PATHS["hcxdumptool"], "-h"], check=False)
 
     version_text = "\n".join(
         part for part in (version_result.stdout, version_result.stderr) if part
@@ -874,7 +943,7 @@ def prepare_target_filter(
     # hcxdumptool 7.x
     if "--bpfc" in help_text:
         compile_result = subprocess.run(
-            ["hcxdumptool", f"--bpfc=wlan addr3 {hex_bssid}"],
+            [TOOL_PATHS["hcxdumptool"], f"--bpfc=wlan addr3 {hex_bssid}"],
             capture_output=True,
         )
         if compile_result.returncode != 0 or not compile_result.stdout.strip():
@@ -969,9 +1038,48 @@ def cmd_capture(args: argparse.Namespace) -> int:
             "NetworkManager/wpa_supplicant."
         )
 
+    if args.interface is not None:
+        validate_iface_name(args.interface)
     iface = pick_interface(args.interface)
     if not is_wireless_interface(iface):
         raise AuditError(f"Interface {iface} is not a Wi-Fi interface.")
+
+    mac_state_dir = Path("/run/rawauth")
+    mac_state_file = mac_state_dir / f"{iface}.mac"
+    if mac_state_file.is_file():
+        saved_mac = read_sysfs_text(mac_state_file)
+        if saved_mac:
+            if shutil.which("ip") is None:
+                log_warn(
+                    f"Saved MAC file {mac_state_file} exists but ip not found."
+                )
+            else:
+                down_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "down"], check=False
+                )
+                address_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "address",
+                     saved_mac],
+                    check=False,
+                )
+                up_result = run_command(
+                    ["ip", "link", "set", "dev", iface, "up"], check=False
+                )
+                if (down_result.returncode == 0
+                        and address_result.returncode == 0
+                        and up_result.returncode == 0):
+                    try:
+                        mac_state_file.unlink()
+                    except OSError as exc:
+                        log_warn(
+                            f"Failed to remove {mac_state_file}: {exc}"
+                        )
+                    log_ok(f"Restored MAC of {iface} from {mac_state_file}.")
+                else:
+                    log_warn(
+                        f"Failed to restore saved MAC for {iface}; "
+                        f"state kept in {mac_state_file}."
+                    )
 
     bssid: Optional[str] = normalize_bssid(args.bssid) if args.bssid else None
     channel: Optional[int] = args.channel
@@ -1045,7 +1153,9 @@ def cmd_capture(args: argparse.Namespace) -> int:
                 "all nearby networks. For targeted capture specify --bssid."
             )
 
-        command: List[str] = ["hcxdumptool", "-i", iface, "-w", str(output)]
+        command: List[str] = [
+            TOOL_PATHS["hcxdumptool"], "-i", iface, "-w", str(output)
+        ]
         if channel is not None:
             channel_argument = format_hcxdumptool_channel(
                 channel, target_frequency, major
@@ -1056,6 +1166,14 @@ def cmd_capture(args: argparse.Namespace) -> int:
         if args.dry_run:
             log_info("Dry-run. Command: " + " ".join(command))
             return 0
+
+        audit_log(
+            "capture_start",
+            iface=iface,
+            bssid=bssid if bssid is not None else "",
+            channel=channel if channel is not None else "",
+            output=str(output),
+        )
 
         # Pre-flight checks run before stopping services.
         if not os.access(str(output.parent), os.W_OK):
@@ -1090,6 +1208,21 @@ def cmd_capture(args: argparse.Namespace) -> int:
                     Path("/sys/class/net") / iface / "address"
                 )
                 if original_mac:
+                    mac_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    os.chmod(mac_state_dir, 0o700)
+                    try:
+                        state_fd = os.open(
+                            str(mac_state_file),
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600,
+                        )
+                        with os.fdopen(state_fd, "w", encoding="utf-8") as handle:
+                            handle.write(original_mac + "\n")
+                    except OSError as exc:
+                        raise AuditError(
+                            f"Failed to persist original MAC to "
+                            f"{mac_state_file}: {exc}"
+                        ) from exc
                     mac_bytes = bytearray(os.urandom(6))
                     mac_bytes[0] = (mac_bytes[0] & 0xfe) | 0x02
                     random_mac = ":".join(
@@ -1201,6 +1334,12 @@ def cmd_capture(args: argparse.Namespace) -> int:
                     )
                 else:
                     log_ok(f"Restored MAC of {iface} to {original_mac}.")
+                    try:
+                        mac_state_file.unlink()
+                    except OSError as exc:
+                        log_warn(
+                            f"Failed to remove {mac_state_file}: {exc}"
+                        )
             for temp_path in temp_files:
                 try:
                     os.unlink(temp_path)
@@ -1213,18 +1352,22 @@ def cmd_capture(args: argparse.Namespace) -> int:
 
     if interrupted:
         log_warn("Capture interrupted by the user.")
+        audit_log("capture_done", iface=iface, rc=130, size=0)
         return 130
 
-    if not output.exists():
+    if not output.is_file() or output.is_symlink():
         raise AuditError(
-            f"hcxdumptool did not create file {output}. Check the output above: "
-            "the adapter may not support monitor mode or may be busy."
+            f"hcxdumptool did not create a regular file {output}. "
+            "Check the output above: the adapter may not support monitor "
+            "mode or may be busy."
         )
     size = output.stat().st_size
     if size == 0:
         raise AuditError(
             f"File {output} is empty. Probably no packets during capture."
         )
+    os.chmod(output, 0o600)
+    audit_log("capture_done", iface=iface, rc=0, size=size)
 
     log_ok(f"Capture saved: {output} ({size} bytes).")
     log_info(
@@ -1267,6 +1410,7 @@ def count_hashes_in_file(path: Path) -> Tuple[int, int]:
 
 def cmd_convert(args: argparse.Namespace) -> int:
     """Convert pcapng to hashcat 22000 via hcxpcapngtool."""
+    hcxhashtool_path: Optional[str] = None
     input_path = Path(args.input).expanduser()
     output_path = Path(args.output).expanduser()
 
@@ -1284,7 +1428,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     log_info(f"Converting {input_path} -> {output_path} ...")
     result = run_command(
-        ["hcxpcapngtool", "-o", str(output_path), str(input_path)],
+        [TOOL_PATHS["hcxpcapngtool"], "-o", str(output_path), str(input_path)],
         check=False,
     )
     combined = "\n".join(part for part in (result.stdout, result.stderr) if part)
@@ -1307,9 +1451,9 @@ def cmd_convert(args: argparse.Namespace) -> int:
     if result.returncode != 0:
         log_warn(f"hcxpcapngtool exited with code {result.returncode}.")
 
-    if not output_path.exists():
+    if not output_path.is_file() or output_path.is_symlink():
         raise AuditError(
-            f"hcxpcapngtool did not create file {output_path}. "
+            f"hcxpcapngtool did not create a regular file {output_path}. "
             "Check that the input pcapng contains a handshake/PMKID."
         )
     size = output_path.stat().st_size
@@ -1323,36 +1467,31 @@ def cmd_convert(args: argparse.Namespace) -> int:
         if shutil.which("hcxhashtool") is None:
             log_warn("hcxhashtool not found; --authorized-only skipped")
         else:
-            file_descriptor, temp_name = tempfile.mkstemp(
+            hcxhashtool_path = resolve_tool("hcxhashtool")
+            temp_dir = tempfile.mkdtemp(
                 prefix=f"{output_path.name}.authorized-",
                 dir=str(output_path.parent),
             )
-            os.close(file_descriptor)
-            temp_path = Path(temp_name)
-            # hcxhashtool refuses to overwrite an existing output file.
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
+            temp_path = Path(temp_dir) / "authorized.hc22000"
             log_info("Filtering authorized EAPOL pairs via hcxhashtool ...")
             filter_result = run_command(
                 [
-                    "hcxhashtool", "-i", str(output_path),
+                    hcxhashtool_path, "-i", str(output_path),
                     "--authorized", "-o", str(temp_path),
                 ],
                 check=False,
             )
             if (filter_result.returncode == 0
                     and temp_path.is_file()
+                    and not temp_path.is_symlink()
                     and temp_path.stat().st_size > 0):
                 os.replace(temp_path, output_path)
+                os.chmod(output_path, 0o600)
+                shutil.rmtree(temp_dir, ignore_errors=True)
                 size = output_path.stat().st_size
                 log_ok(f"Filtered to authorized EAPOL pairs: {output_path}")
             else:
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
+                shutil.rmtree(temp_dir, ignore_errors=True)
                 details = (
                     filter_result.stderr or filter_result.stdout or ""
                 ).strip()
@@ -1362,6 +1501,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
                     + (f": {details}" if details else ".")
                 )
 
+    os.chmod(output_path, 0o600)
     pmkid_total, eapol_total = count_hashes_in_file(output_path)
     tool_pmkid = _extract_count(combined, r"PMKID[^\n]*?:\s*(\d+)")
     tool_eapol = _extract_count(combined, r"EAPOL[^\n]*?:\s*(\d+)")
@@ -1373,6 +1513,15 @@ def cmd_convert(args: argparse.Namespace) -> int:
             f"EAPOL={tool_eapol if tool_eapol is not None else '?'}"
         )
 
+    audit_log(
+        "convert_done",
+        **{
+            "in": str(input_path),
+            "out": str(output_path),
+            "pmkid": pmkid_total,
+            "eapol": eapol_total,
+        },
+    )
     log_ok(f"Done: {output_path} ({size} bytes).")
     log_ok(
         f"Hashes in file: PMKID={pmkid_total}, EAPOL={eapol_total} "
@@ -1451,9 +1600,12 @@ def cmd_scan(args: argparse.Namespace) -> int:
 def cmd_ip(args: argparse.Namespace) -> int:
     """Show the interface IPv4 address and the gateway IP address."""
     iface = args.interface
+    if iface is not None:
+        validate_iface_name(iface)
     if iface is None:
         default_iface = get_default_route_interface()
         if default_iface and is_wireless_interface(default_iface):
+            validate_iface_name(default_iface)
             iface = default_iface
             log_info(f"Using the default route interface: {iface}")
         else:

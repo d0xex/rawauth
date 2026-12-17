@@ -38,7 +38,6 @@ sudo pip install .
 When installed as a user, `~/.local/bin` is not in `sudo`'s PATH. Use one of these forms:
 
 ```bash
-sudo env "PATH=$PATH" rawauth info
 sudo $(command -v rawauth) info
 ```
 
