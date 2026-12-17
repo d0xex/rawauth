@@ -21,6 +21,11 @@ classifiers = [
 
 [project.scripts]
 rawauth = "main:main"
+rawauth-update-oui = "scripts.update_oui:main"
 
 [tool.setuptools]
 py-modules = ["main"]
+packages = ["data", "scripts"]
+
+[tool.setuptools.package-data]
+data = ["oui.csv"]

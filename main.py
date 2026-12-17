@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +62,9 @@ SERVICE_WPA_SUPPLICANT = "wpa_supplicant"
 
 # Resolved absolute paths of required tools populated by check_prerequisites.
 TOOL_PATHS: Dict[str, str] = {}
+
+# Persistent runtime state used to recover after SIGKILL/crash.
+_RUNTIME_DIR = Path("/run/rawauth")
 
 # Type describing a single network obtained during scanning.
 Network = Dict[str, object]
@@ -245,11 +249,15 @@ def get_nmcli_device_states() -> Dict[str, Dict[str, str]]:
 
     An empty dict is returned if nmcli fails.
     """
-    result = run_command(
-        ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
-        check=False,
-    )
     states: Dict[str, Dict[str, str]] = {}
+    try:
+        result = run_command(
+            ["nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status"],
+            check=False,
+        )
+    except AuditError as exc:
+        log_warn(f"nmcli failed to get device states: {exc}")
+        return states
     if result.returncode != 0:
         log_warn(
             "nmcli failed to get device states: "
@@ -330,7 +338,11 @@ def is_wireless_interface(iface: str) -> bool:
 
 def get_wifi_interfaces() -> List[Dict[str, str]]:
     """Return Wi-Fi interfaces, falling back from ``iw dev`` to sysfs then nmcli."""
-    result = run_command(["iw", "dev"], check=False)
+    try:
+        result = run_command(["iw", "dev"], check=False)
+    except AuditError as exc:
+        log_warn(f"iw dev failed: {exc}; trying sysfs...")
+        result = subprocess.CompletedProcess(["iw", "dev"], 127, "", "")
     if result.returncode == 0:
         interfaces = parse_iw_dev(result.stdout)
         if interfaces:
@@ -359,9 +371,13 @@ def get_wifi_interfaces() -> List[Dict[str, str]]:
         return interfaces
 
     log_warn("Could not detect interfaces via sysfs, trying nmcli...")
-    result = run_command(
-        ["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"], check=False
-    )
+    try:
+        result = run_command(
+            ["nmcli", "-t", "-f", "DEVICE,TYPE", "device", "status"], check=False
+        )
+    except AuditError as exc:
+        log_warn(f"nmcli failed to detect interfaces: {exc}")
+        return interfaces
     if result.returncode == 0:
         for line in result.stdout.splitlines():
             parts = split_nmcli_line(line)
@@ -580,13 +596,19 @@ def scan_networks(rescan: bool = True) -> List[Network]:
     if rescan:
         cmd.extend(["--rescan", "yes"])
 
-    result = run_command(cmd, check=False)
+    try:
+        result = run_command(cmd, check=False)
+    except AuditError as exc:
+        result = subprocess.CompletedProcess(cmd, 127, "", str(exc))
     if result.returncode != 0 and rescan:
         log_warn(
             "Failed to rescan via nmcli, using the NetworkManager "
             "cache."
         )
-        result = run_command(cmd[:-2], check=False)
+        try:
+            result = run_command(cmd[:-2], check=False)
+        except AuditError as exc:
+            result = subprocess.CompletedProcess(cmd[:-2], 127, "", str(exc))
     if result.returncode != 0:
         stderr_lower = (result.stderr or "").lower()
         interfaces = get_wifi_interfaces()
@@ -594,12 +616,21 @@ def scan_networks(rescan: bool = True) -> List[Network]:
         if iw_iface is not None:
             log_info(f"nmcli unavailable; using iw scan on {iw_iface}.")
             if shutil.which("ip") is not None:
-                run_command(
-                    ["ip", "link", "set", "dev", iw_iface, "up"], check=False
+                try:
+                    run_command(
+                        ["ip", "link", "set", "dev", iw_iface, "up"], check=False
+                    )
+                except AuditError as exc:
+                    log_warn(f"Failed to bring up {iw_iface}: {exc}")
+            try:
+                iw_result = run_command(
+                    ["iw", "dev", iw_iface, "scan"], check=False
                 )
-            iw_result = run_command(
-                ["iw", "dev", iw_iface, "scan"], check=False
-            )
+            except AuditError as exc:
+                log_warn(f"iw scan failed: {exc}")
+                iw_result = subprocess.CompletedProcess(
+                    ["iw", "dev", iw_iface, "scan"], 127, "", str(exc)
+                )
             if iw_result.returncode == 0:
                 iw_networks: List[Network] = []
                 current: Optional[Dict[str, object]] = None
@@ -734,10 +765,13 @@ def print_network_table(networks: List[Network]) -> None:
 
 def lookup_bssid_details(bssid: str) -> Tuple[Optional[int], Optional[int]]:
     """Find AP channel/frequency by BSSID in the nmcli cache (no new scan)."""
-    result = run_command(
-        ["nmcli", "-t", "-f", "BSSID,CHAN,FREQ", "device", "wifi", "list"],
-        check=False,
-    )
+    try:
+        result = run_command(
+            ["nmcli", "-t", "-f", "BSSID,CHAN,FREQ", "device", "wifi", "list"],
+            check=False,
+        )
+    except AuditError:
+        return None, None
     if result.returncode != 0:
         return None, None
 
@@ -766,10 +800,16 @@ def get_ip_info(iface: str) -> Tuple[List[str], str]:
     addresses: List[str] = []
     gateway = ""
 
-    result = run_command(
-        ["nmcli", "-t", "-f", "IP4.ADDRESS,IP4.GATEWAY", "device", "show", iface],
-        check=False,
-    )
+    try:
+        result = run_command(
+            ["nmcli", "-t", "-f", "IP4.ADDRESS,IP4.GATEWAY",
+             "device", "show", iface],
+            check=False,
+        )
+    except AuditError:
+        result = subprocess.CompletedProcess(
+            ["nmcli", "device", "show", iface], 127, "", ""
+        )
     if result.returncode == 0:
         for line in result.stdout.splitlines():
             key, separator, value = line.partition(":")
@@ -854,36 +894,79 @@ def stop_network_services() -> List[str]:
     return stopped
 
 
-def start_network_services(services: Sequence[str]) -> None:
-    """Start back services stopped before capture."""
+def _start_service_once(
+    service: str, has_systemctl: bool, has_service: bool
+) -> Tuple[bool, str]:
+    """Try to start one service with systemctl and/or service fallback."""
+    details = ""
+    if has_systemctl:
+        try:
+            result = run_command(["systemctl", "start", service], check=False)
+        except AuditError as exc:
+            result = subprocess.CompletedProcess(
+                ["systemctl", "start", service], 127, "", str(exc)
+            )
+        if result.returncode == 0:
+            return True, ""
+        details = (result.stderr or result.stdout).strip()
+    if has_service and has_systemctl:
+        try:
+            fallback = run_command(["service", service, "start"], check=False)
+        except AuditError as exc:
+            fallback = subprocess.CompletedProcess(
+                ["service", service, "start"], 127, "", str(exc)
+            )
+        if fallback.returncode == 0:
+            return True, ""
+        details = details or (fallback.stderr or fallback.stdout).strip()
+    elif has_service and not has_systemctl:
+        try:
+            result = run_command(["service", service, "start"], check=False)
+        except AuditError as exc:
+            result = subprocess.CompletedProcess(
+                ["service", service, "start"], 127, "", str(exc)
+            )
+        if result.returncode == 0:
+            return True, ""
+        details = (result.stderr or result.stdout).strip()
+    return False, details or "unknown error"
+
+
+def start_network_services(services: Sequence[str]) -> bool:
+    """Start back services stopped before capture; retry failures."""
     if not services:
-        return
+        return True
 
     has_systemctl = shutil.which("systemctl") is not None
     has_service = shutil.which("service") is not None
     log_info("Restoring network services...")
+    all_ok = True
+    attempts = 3
+    if not has_systemctl and not has_service:
+        log_warn("Neither systemctl nor service found; cannot restore services.")
+        return False
     for service in reversed(list(services)):
-        if has_systemctl:
-            result = run_command(["systemctl", "start", service], check=False)
-        elif has_service:
-            result = run_command(["service", service, "start"], check=False)
-        else:
-            log_warn(
-                f"Neither systemctl nor service found; skipping {service}."
+        started = False
+        details = ""
+        for attempt in range(1, attempts + 1):
+            started, details = _start_service_once(
+                service, has_systemctl, has_service
             )
-            continue
-        if result.returncode != 0:
-            details = (result.stderr or result.stdout).strip()
-            if has_systemctl and has_service:
-                fallback = run_command(
-                    ["service", service, "start"], check=False
+            if started:
+                break
+            if attempt < attempts:
+                log_warn(
+                    f"Failed to start {service} "
+                    f"(attempt {attempt}/{attempts}): {details}; retrying..."
                 )
-                if fallback.returncode == 0:
-                    log_ok(f"Service {service} started.")
-                    continue
-            log_warn(f"Failed to start {service}: {details or 'unknown error'}")
-        else:
+                time.sleep(1)
+        if started:
             log_ok(f"Service {service} started.")
+        else:
+            all_ok = False
+            log_warn(
+                f"Failed to start {service} after {attempts} attempts: {details}"
+            )
 
     # Give NetworkManager time to bring up the connection and check the state.
     time.sleep(2)
@@ -892,10 +975,26 @@ def start_network_services(services: Sequence[str]) -> None:
             if _is_service_active(service):
                 log_ok(f"{service}: active")
             else:
-                log_warn(f"{service} did not reach the active state - check "
-                         f"manually: systemctl status {service}")
+                # One more recovery round if start returned success but the
+                # service did not become active.
+                retry_ok, retry_details = _start_service_once(
+                    service, has_systemctl, has_service
+                )
+                if retry_ok:
+                    time.sleep(1)
+                    retry_ok = _is_service_active(service)
+                if retry_ok:
+                    log_ok(f"{service}: active")
+                else:
+                    all_ok = False
+                    log_warn(
+                        f"{service} did not reach the active state "
+                        f"({retry_details or 'check systemctl status'}); "
+                        "state kept for recovery."
+                    )
     else:
         log_warn("systemctl not found; cannot verify service state.")
+    return all_ok
 
 
 # Capture (hcxdumptool)
@@ -1092,12 +1191,22 @@ class _TeeStream:
 @contextmanager
 def _tee_output_to_file(path: Path):
     """Append stdout/stderr output to a 0600 file without hiding the console."""
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        raise AuditError(f"Cannot open session log {path}: {exc}") from exc
     try:
         os.fchmod(fd, 0o600)
     except OSError:
         pass
-    handle = os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+    try:
+        handle = os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+    except BaseException:
+        os.close(fd)
+        raise
     old_stdout = sys.stdout
     old_stderr = sys.stderr
     sys.stdout = _TeeStream(old_stdout, handle)
@@ -1119,11 +1228,17 @@ def _tee_output_to_file(path: Path):
 
 
 def _ensure_private_dir(path: Path) -> None:
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        info = os.lstat(str(path))
+    except OSError as exc:
+        raise AuditError(f"Cannot create private directory {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise AuditError(f"Refusing to use non-directory or symlink: {path}")
     try:
         os.chmod(path, 0o700)
-    except OSError:
-        pass
+    except OSError as exc:
+        raise AuditError(f"Cannot set permissions on {path}: {exc}") from exc
 
 
 def _clean_session_ssid(ssid: str) -> str:
@@ -1231,6 +1346,174 @@ def update_session_metadata(
         log_warn(f"Failed to update session metadata: {exc}")
 
 
+def _pid_is_alive(pid: object) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def save_recovery_state(
+    interface: str, original_mac: str, stopped_services: Sequence[str]
+) -> None:
+    """Persist what must be restored if capture is killed/crashes."""
+    if not original_mac and not stopped_services:
+        return
+    _ensure_private_dir(_RUNTIME_DIR)
+    _write_json_private(
+        _RUNTIME_DIR / "recovery.json",
+        {
+            "pid": os.getpid(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "interface": interface,
+            "original_mac": original_mac,
+            "stopped_services": list(stopped_services),
+        },
+    )
+
+
+def clear_recovery_state() -> None:
+    try:
+        (_RUNTIME_DIR / "recovery.json").unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        log_warn(f"Failed to remove recovery state: {exc}")
+
+
+def recover_runtime_state(explicit: bool = False) -> bool:
+    """Restore MAC and services left behind after SIGKILL/crash/reboot."""
+    state_path = _RUNTIME_DIR / "recovery.json"
+    state: Optional[Dict[str, object]] = None
+    had_state = False
+    if state_path.exists() or state_path.is_symlink():
+        had_state = True
+        if state_path.is_symlink() or not state_path.is_file():
+            log_warn(f"Refusing to read recovery state: {state_path}")
+            return False
+        try:
+            with state_path.open("r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if not isinstance(loaded, dict):
+                raise ValueError("not a JSON object")
+            state = loaded
+        except (OSError, ValueError) as exc:
+            log_warn(f"Failed to read recovery state {state_path}: {exc}")
+            return False
+        pid = state.get("pid")
+        if _pid_is_alive(pid):
+            if explicit:
+                log_warn(
+                    f"Active capture process (pid={pid}) is still running; "
+                    "stop it before running recover."
+                )
+                return False
+            log_info("Active capture in progress; skipping automatic recovery.")
+            return True
+
+    mac_targets: Dict[str, str] = {}
+    try:
+        if _RUNTIME_DIR.is_dir():
+            for path in sorted(_RUNTIME_DIR.glob("*.mac")):
+                if path.is_symlink():
+                    log_warn(f"Refusing to read symlinked MAC state: {path}")
+                    continue
+                iface_name = path.stem
+                try:
+                    validate_iface_name(iface_name)
+                except AuditError:
+                    log_warn(f"Skipping invalid MAC state file: {path}")
+                    continue
+                saved_mac = read_sysfs_text(path)
+                if saved_mac:
+                    mac_targets[iface_name] = saved_mac
+    except OSError as exc:
+        log_warn(f"Failed to scan runtime state directory: {exc}")
+
+    if state is not None:
+        iface_value = state.get("interface")
+        mac_value = state.get("original_mac")
+        if (
+            isinstance(iface_value, str)
+            and iface_value
+            and isinstance(mac_value, str)
+            and mac_value
+        ):
+            mac_targets.setdefault(iface_value, mac_value)
+
+    if not mac_targets and not had_state:
+        if explicit:
+            log_ok("Nothing to recover.")
+        return True
+
+    all_ok = True
+    ip_available = shutil.which("ip") is not None
+    for iface_name, original_mac in mac_targets.items():
+        if not (Path("/sys/class/net") / iface_name).exists():
+            log_warn(f"Cannot restore MAC: interface {iface_name} not found.")
+            all_ok = False
+            continue
+        if not ip_available:
+            log_warn(f"Cannot restore MAC of {iface_name}: ip utility not found.")
+            all_ok = False
+            continue
+        down_result = run_command(
+            ["ip", "link", "set", "dev", iface_name, "down"], check=False
+        )
+        address_result = run_command(
+            ["ip", "link", "set", "dev", iface_name, "address", original_mac],
+            check=False,
+        )
+        up_result = run_command(
+            ["ip", "link", "set", "dev", iface_name, "up"], check=False
+        )
+        if (down_result.returncode == 0
+                and address_result.returncode == 0
+                and up_result.returncode == 0):
+            log_ok(f"Restored MAC of {iface_name} to {original_mac}.")
+            mac_state_file = _RUNTIME_DIR / f"{iface_name}.mac"
+            try:
+                mac_state_file.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                log_warn(f"Failed to remove {mac_state_file}: {exc}")
+        else:
+            log_warn(f"Failed to restore MAC {original_mac} on {iface_name}.")
+            all_ok = False
+
+    services: List[str] = []
+    if state is not None:
+        raw_services = state.get("stopped_services")
+        if isinstance(raw_services, list):
+            services = [str(item) for item in raw_services if str(item)]
+    if services:
+        try:
+            if not start_network_services(services):
+                all_ok = False
+        except Exception as exc:
+            log_warn(f"Failed to restore network services: {exc}")
+            all_ok = False
+
+    if all_ok:
+        clear_recovery_state()
+        if explicit:
+            log_ok("Recovery complete.")
+    return all_ok
+
+
+def cmd_recover(args: argparse.Namespace) -> int:
+    """Restore Wi-Fi services and MAC after an interrupted capture."""
+    return 0 if recover_runtime_state(explicit=True) else 1
+
+
 def find_session_dir(input_path: Path) -> Optional[Path]:
     """Return ./sessions/<session> if input_path is inside such a session."""
     try:
@@ -1267,10 +1550,15 @@ def _capture_with_session(args: argparse.Namespace) -> int:
             ssid = found_ssid
 
     session_dir = build_session_dir(ssid, bssid or "")
+    explicit_output = getattr(args, "output", None)
+    if getattr(args, "dry_run", False):
+        if explicit_output is None:
+            args.output = str(session_dir / "capture.pcapng")
+        return _cmd_capture_impl(args)
+
     _ensure_private_dir(session_dir.parent)
     _ensure_private_dir(session_dir)
 
-    explicit_output = getattr(args, "output", None)
     if explicit_output is not None:
         output_path = Path(str(explicit_output)).expanduser()
     else:
@@ -1314,6 +1602,10 @@ def _capture_with_session(args: argparse.Namespace) -> int:
                 error = str(exc) or exc.__class__.__name__
                 raise
     finally:
+        if hasattr(args, "_rawauth_channel"):
+            metadata["channel"] = getattr(args, "_rawauth_channel")
+        if hasattr(args, "_rawauth_interface"):
+            metadata["interface"] = getattr(args, "_rawauth_interface")
         metadata["timestamp_end"] = datetime.now(timezone.utc).isoformat()
         metadata["capture_success"] = success and error is None
         metadata["error"] = error
@@ -1330,6 +1622,11 @@ def cmd_capture(args: argparse.Namespace) -> int:
     6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
     Channels on 7+ need a band suffix (6a/36b).
     """
+    if not getattr(args, "dry_run", False):
+        try:
+            recover_runtime_state()
+        except Exception as exc:
+            log_warn(f"Automatic recovery failed: {exc}")
     if getattr(args, "session", False):
         return _capture_with_session(args)
     if getattr(args, "output", None) is None:
@@ -1360,8 +1657,9 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
     iface = pick_interface(args.interface)
     if not is_wireless_interface(iface):
         raise AuditError(f"Interface {iface} is not a Wi-Fi interface.")
+    setattr(args, "_rawauth_interface", iface)
 
-    mac_state_dir = Path("/run/rawauth")
+    mac_state_dir = _RUNTIME_DIR
     mac_state_file = mac_state_dir / f"{iface}.mac"
     if mac_state_file.is_file():
         saved_mac = read_sysfs_text(mac_state_file)
@@ -1404,12 +1702,12 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
         raise AuditError(f"Invalid channel: {channel} (allowed 1..233).")
 
     output = Path(args.output).expanduser()
-    if output.exists() and not args.dry_run:
+    if (output.exists() or output.is_symlink()) and not args.dry_run:
         raise AuditError(
             f"File already exists: {output}. Delete it or choose another name "
             "(for example, with a timestamp)."
         )
-    if not output.parent.exists():
+    if not output.parent.exists() and not args.dry_run:
         raise AuditError(f"Output directory does not exist: {output.parent}")
 
     # The channel and frequency from the nmcli cache are needed before stop.
@@ -1437,6 +1735,8 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
                     f"on channel {found_channel}."
                 )
 
+    setattr(args, "_rawauth_channel", channel)
+
     temp_files: List[str] = []
     process: Optional[subprocess.Popen] = None
     reader: Optional[threading.Thread] = None
@@ -1453,6 +1753,8 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
         sigterm_received = True
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
+    capture_audit_started = False
+    recovery_ok = True
 
     try:
         major, help_text = get_hcxdumptool_capabilities()
@@ -1491,6 +1793,7 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
             channel=channel if channel is not None else "",
             output=str(output),
         )
+        capture_audit_started = True
 
         # Pre-flight checks run before stopping services.
         if not os.access(str(output.parent), os.W_OK):
@@ -1516,6 +1819,11 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
                     )
 
         stopped_services = stop_network_services()
+        if stopped_services:
+            try:
+                save_recovery_state(iface, "", stopped_services)
+            except Exception as exc:
+                log_warn(f"Failed to save recovery state: {exc}")
 
         if args.random_mac and not args.dry_run:
             if shutil.which("ip") is None:
@@ -1525,14 +1833,12 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
                     Path("/sys/class/net") / iface / "address"
                 )
                 if original_mac:
-                    mac_state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    os.chmod(mac_state_dir, 0o700)
+                    _ensure_private_dir(mac_state_dir)
+                    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+                    if hasattr(os, "O_NOFOLLOW"):
+                        flags |= os.O_NOFOLLOW
                     try:
-                        state_fd = os.open(
-                            str(mac_state_file),
-                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-                            0o600,
-                        )
+                        state_fd = os.open(str(mac_state_file), flags, 0o600)
                         with os.fdopen(state_fd, "w", encoding="utf-8") as handle:
                             handle.write(original_mac + "\n")
                     except OSError as exc:
@@ -1571,6 +1877,11 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
                     log_warn(
                         f"Could not read MAC of {iface}; --random-mac skipped"
                     )
+        if mac_changed and original_mac:
+            try:
+                save_recovery_state(iface, original_mac, stopped_services)
+            except Exception as exc:
+                log_warn(f"Failed to save recovery state: {exc}")
 
         log_info("Starting: " + " ".join(command))
         if channel is None:
@@ -1617,53 +1928,81 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         interrupted = True
         log_warn("Received Ctrl+C - interrupting capture and restoring network...")
+    except BaseException:
+        if capture_audit_started:
+            audit_log("capture_done", iface=iface, rc=1, size=0)
+        raise
     finally:
         # SIGTERM during cleanup must not interrupt restoration.
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         try:
             # Order matters: stop the process first, then restore the network.
             if process is not None:
-                _stop_process(process)
+                try:
+                    _stop_process(process)
+                except Exception as exc:
+                    recovery_ok = False
+                    log_warn(f"Failed to stop hcxdumptool cleanly: {exc}")
+                if process.poll() is None:
+                    recovery_ok = False
                 if reader is not None:
-                    reader.join(timeout=3)
+                    try:
+                        reader.join(timeout=3)
+                    except Exception as exc:
+                        log_warn(f"Failed to join output reader: {exc}")
                 try:
                     if process.stdout is not None:
                         process.stdout.close()
                 except OSError:
                     pass
             if mac_changed and original_mac:
-                down_result = run_command(
-                    ["ip", "link", "set", "dev", iface, "down"], check=False
-                )
-                address_result = run_command(
-                    ["ip", "link", "set", "dev", iface, "address",
-                     original_mac],
-                    check=False,
-                )
-                up_result = run_command(
-                    ["ip", "link", "set", "dev", iface, "up"], check=False
-                )
-                if (down_result.returncode != 0
-                        or address_result.returncode != 0
-                        or up_result.returncode != 0):
-                    log_warn(
-                        f"Failed to restore MAC {original_mac} on {iface}."
+                try:
+                    down_result = run_command(
+                        ["ip", "link", "set", "dev", iface, "down"], check=False
                     )
-                else:
-                    log_ok(f"Restored MAC of {iface} to {original_mac}.")
-                    try:
-                        mac_state_file.unlink()
-                    except OSError as exc:
+                    address_result = run_command(
+                        ["ip", "link", "set", "dev", iface, "address",
+                         original_mac],
+                        check=False,
+                    )
+                    up_result = run_command(
+                        ["ip", "link", "set", "dev", iface, "up"], check=False
+                    )
+                    if (down_result.returncode != 0
+                            or address_result.returncode != 0
+                            or up_result.returncode != 0):
+                        recovery_ok = False
                         log_warn(
-                            f"Failed to remove {mac_state_file}: {exc}"
+                            f"Failed to restore MAC {original_mac} on {iface}."
                         )
+                    else:
+                        log_ok(f"Restored MAC of {iface} to {original_mac}.")
+                        try:
+                            mac_state_file.unlink()
+                        except OSError as exc:
+                            log_warn(
+                                f"Failed to remove {mac_state_file}: {exc}"
+                            )
+                except Exception as exc:
+                    recovery_ok = False
+                    log_warn(f"Failed to restore MAC {original_mac} on {iface}: {exc}")
             for temp_path in temp_files:
                 try:
                     os.unlink(temp_path)
                 except OSError as exc:
                     log_warn(f"Failed to remove temporary file {temp_path}: {exc}")
             if stopped_services:
-                start_network_services(stopped_services)
+                try:
+                    if not start_network_services(stopped_services):
+                        recovery_ok = False
+                except Exception as exc:
+                    recovery_ok = False
+                    log_warn(
+                        "Failed to restore network services "
+                        f"{', '.join(stopped_services)}: {exc}"
+                    )
+            if recovery_ok:
+                clear_recovery_state()
         finally:
             signal.signal(signal.SIGTERM, prev_handler)
 
@@ -1673,6 +2012,8 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
         return 130
 
     if not output.is_file() or output.is_symlink():
+        if capture_audit_started:
+            audit_log("capture_done", iface=iface, rc=1, size=0)
         raise AuditError(
             f"hcxdumptool did not create a regular file {output}. "
             "Check the output above: the adapter may not support monitor "
@@ -1680,6 +2021,8 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
         )
     size = output.stat().st_size
     if size == 0:
+        if capture_audit_started:
+            audit_log("capture_done", iface=iface, rc=1, size=0)
         raise AuditError(
             f"File {output} is empty. Probably no packets during capture."
         )
@@ -1749,7 +2092,7 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
     if not output_path.parent.exists():
         raise AuditError(f"Output directory does not exist: {output_path.parent}")
-    if output_path.exists():
+    if output_path.exists() or output_path.is_symlink():
         raise AuditError(
             f"File already exists: {output_path}. Delete it or choose another "
             "name (for example, with a timestamp)."
@@ -1882,6 +2225,10 @@ def cmd_convert(args: argparse.Namespace) -> int:
 
 def cmd_info(args: argparse.Namespace) -> int:
     """Show the adapter model and Wi-Fi interface states."""
+    try:
+        recover_runtime_state()
+    except Exception as exc:
+        log_warn(f"Automatic recovery failed: {exc}")
     log_info("Collecting adapter and interface information...")
     interfaces = get_wifi_interfaces()
     if not interfaces:
@@ -1919,6 +2266,10 @@ def cmd_info(args: argparse.Namespace) -> int:
 
 def cmd_scan(args: argparse.Namespace) -> int:
     """Scan the air and show a table of networks."""
+    try:
+        recover_runtime_state()
+    except Exception as exc:
+        log_warn(f"Automatic recovery failed: {exc}")
     log_info("Scanning the air via NetworkManager (this may take a few seconds)...")
     networks = scan_networks(rescan=True)
 
@@ -1939,6 +2290,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
 
 def cmd_ip(args: argparse.Namespace) -> int:
     """Show the interface IPv4 address and the gateway IP address."""
+    try:
+        recover_runtime_state()
+    except Exception as exc:
+        log_warn(f"Automatic recovery failed: {exc}")
     iface = args.interface
     if iface is not None:
         validate_iface_name(iface)
@@ -2009,6 +2364,11 @@ def build_parser() -> argparse.ArgumentParser:
         "scan", help="scan the air and show the network list"
     )
     scan_parser.set_defaults(func=cmd_scan)
+
+    recover_parser = subparsers.add_parser(
+        "recover", help="restore Wi-Fi services and MAC after interrupted capture"
+    )
+    recover_parser.set_defaults(func=cmd_recover)
 
     ip_parser = subparsers.add_parser(
         "ip", help="show the interface and gateway IP address"
@@ -2096,7 +2456,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         require_root()
-        check_prerequisites()
+        if getattr(args, "command", None) != "recover":
+            check_prerequisites()
         return int(args.func(args))
     except AuditError as exc:
         log_error(str(exc))

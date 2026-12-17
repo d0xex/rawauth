@@ -81,6 +81,12 @@ The OUI database ages over time. Refresh it periodically from the Wireshark `man
 python3 scripts/update_oui.py
 ```
 
+For a pip/pipx installation use the installed command:
+
+```bash
+rawauth-update-oui
+```
+
 The script downloads `manuf`, keeps only 24-bit OUI entries, sorts them and atomically replaces `data/oui.csv`.
 
 ### ip
@@ -128,6 +134,14 @@ sudo rawauth convert --input capture.pcapng --output capture.hc22000 --authorize
 ```
 
 If `hcxhashtool` is missing, the flag is skipped with a warning and the unfiltered output is kept.
+
+### recover
+
+```bash
+sudo rawauth recover
+```
+
+Restores the original interface MAC and starts NetworkManager/wpa_supplicant with retries after a crash, OOM kill, `kill -9` or another interrupted capture. The recovery state is stored in `/run/rawauth/` (0600). The same stale-state recovery runs automatically at the start of `capture`, `scan`, `info` and `ip`.
 
 ## Brute
 

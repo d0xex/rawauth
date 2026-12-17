@@ -81,6 +81,12 @@ sudo rawauth scan
 python3 scripts/update_oui.py
 ```
 
+Для установки через pip/pipx используйте установленную команду:
+
+```bash
+rawauth-update-oui
+```
+
 Скрипт скачивает `manuf`, оставляет только записи с 24-битным OUI, сортирует их и атомарно заменяет `data/oui.csv`.
 
 ### ip
@@ -128,6 +134,14 @@ sudo rawauth convert --input capture.pcapng --output capture.hc22000 --authorize
 ```
 
 Если `hcxhashtool` отсутствует, опция пропускается с предупреждением, а неотфильтрованный файл сохраняется.
+
+### recover
+
+```bash
+sudo rawauth recover
+```
+
+Восстанавливает исходный MAC интерфейса и запускает NetworkManager/wpa_supplicant с повторными попытками после сбоя, OOM kill, `kill -9` или другого прерванного захвата. Состояние хранится в `/run/rawauth/` (права 0600). Такое же восстановление устаревшего состояния автоматически выполняется при старте `capture`, `scan`, `info` и `ip`.
 
 ## Брутфорс
 

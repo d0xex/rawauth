@@ -277,6 +277,14 @@ for SIGINT. `stdout=subprocess.PIPE`, `stderr=subprocess.STDOUT`, `text=True`
 and `bufsize=1` let a daemon thread read lines and print them with a `    | `
 prefix while the main thread keeps the deadline.
 
+Recovery state is persisted in `/run/rawauth/recovery.json` (0600) together with
+`<iface>.mac` files. The state records the capture PID, interface, original MAC
+and stopped services. On normal cleanup it is removed. After `kill -9`, OOM kill
+or any crash where `finally` did not run, `rawauth recover` restores the MAC and
+starts NetworkManager/wpa_supplicant with retries; the same stale-state recovery
+runs automatically at the start of `capture`, `scan`, `info` and `ip`. A state
+owned by a still-running capture PID is not touched.
+
 With `--session`, `cmd_capture` wraps the capture in `./sessions/<YYYY-MM-DD>_<SSID>_<BSSID>/`:
 the SSID is looked up in the nmcli cache, sanitized to `[A-Za-z0-9_-]` and
 truncated to 32 characters (fallback `unknown-ssid`), and the BSSID is stored

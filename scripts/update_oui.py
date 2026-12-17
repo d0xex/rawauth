@@ -45,9 +45,12 @@ def write_atomic(path, entries):
         dir=str(path.parent), prefix=path.name + ".", suffix=".tmp"
     )
     try:
+        os.fchmod(fd, 0o644)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             for oui, vendor in entries:
                 handle.write(f"{oui},{vendor}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp_name, str(path))
     except BaseException:
         try:
@@ -61,6 +64,11 @@ def main():
     with urllib.request.urlopen(MANUF_URL, timeout=60) as response:
         text = response.read().decode("utf-8", errors="replace")
     entries = parse_manuf(text)
+    if len(entries) < 1000:
+        raise SystemExit(
+            "Refusing to overwrite OUI database: downloaded manuf data "
+            f"contains only {len(entries)} valid 24-bit OUI entries."
+        )
     write_atomic(DEFAULT_OUTPUT, entries)
     print(f"Wrote {len(entries)} OUI entries to {DEFAULT_OUTPUT}")
 
