@@ -73,6 +73,16 @@ sudo rawauth info
 sudo rawauth scan
 ```
 
+Вендор определяется по локальному файлу `data/oui.csv`; при отсутствии OUI выводится `unknown`, а для locally administered (рандомизированных) MAC — `randomized`.
+
+База OUI со временем устаревает, поэтому периодически обновляйте её из базы Wireshark `manuf`:
+
+```bash
+python3 scripts/update_oui.py
+```
+
+Скрипт скачивает `manuf`, оставляет только записи с 24-битным OUI, сортирует их и атомарно заменяет `data/oui.csv`.
+
 ### ip
 
 ```bash
@@ -93,6 +103,14 @@ sudo rawauth capture -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -o test.pcapng -d 120
 
 Использовать кэшированный канал nmcli, когда `--channel` не задан: `--use-cached-channel`.
 
+Создать самодостаточную сессию флагом `--session`:
+
+```bash
+sudo rawauth capture --session -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -d 60
+```
+
+Директория сессии — `./sessions/<YYYY-MM-DD>_<SSID>_<BSSID>/` (SSID берётся из кэша nmcli, очищается или заменяется на `unknown-ssid`; BSSID без двоеточий). Без явного `--output` захват сохраняется в `<session_dir>/capture.pcapng`; с `--output` pcapng остаётся по указанному пути, а метаданные и логи всё равно пишутся в директорию сессии. `capture.log` дублирует вывод захвата, а `metadata.json` хранит время начала/окончания, цель, вендора, интерфейс, длительность, путь к файлу, признак успеха и ошибку. Повторный запуск по той же точке в тот же день переиспользует директорию.
+
 ### convert
 
 ```bash
@@ -100,6 +118,8 @@ sudo rawauth convert --input capture.pcapng --output capture.hc22000
 ```
 
 На выходе `.hc22000` со строками `WPA*01*` (PMKID) и `WPA*02*` (EAPOL).
+
+Если `--input` находится внутри `./sessions/<session>/`, `--output` можно не указывать: результат будет записан в `<session>/capture.hc22000`, а `metadata.json` дополнится полями `converted`, `hashes_pmkid`, `hashes_eapol` и `converted_output`.
 
 Оставить только authorized EAPOL-пары (через `hcxhashtool --authorized`):
 

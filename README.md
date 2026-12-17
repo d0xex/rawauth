@@ -73,6 +73,16 @@ sudo rawauth info
 sudo rawauth scan
 ```
 
+The vendor column comes from local `data/oui.csv`; missing OUIs show `unknown`, and locally administered (randomized) MACs show `randomized`.
+
+The OUI database ages over time. Refresh it periodically from the Wireshark `manuf` database:
+
+```bash
+python3 scripts/update_oui.py
+```
+
+The script downloads `manuf`, keeps only 24-bit OUI entries, sorts them and atomically replaces `data/oui.csv`.
+
 ### ip
 
 ```bash
@@ -93,6 +103,14 @@ Randomize the interface MAC for the capture and restore it afterwards: `--random
 
 Use the cached nmcli channel when `--channel` is omitted: `--use-cached-channel`.
 
+Create a self-contained session with `--session`:
+
+```bash
+sudo rawauth capture --session -i wlan0 -b AA:BB:CC:DD:EE:FF -c 6 -d 60
+```
+
+The session directory is `./sessions/<YYYY-MM-DD>_<SSID>_<BSSID>/` (the SSID is resolved from the nmcli cache, sanitized, or replaced with `unknown-ssid`; the BSSID has no colons). Without an explicit `--output`, the capture is saved as `<session_dir>/capture.pcapng`; with `--output` the pcapng stays at the given path while metadata and logs still go to the session directory. `capture.log` duplicates the capture output, and `metadata.json` records timestamps, target, vendor, interface, duration, output path, success flag and error. Re-running the same target on the same day reuses the directory.
+
 ### convert
 
 ```bash
@@ -100,6 +118,8 @@ sudo rawauth convert --input capture.pcapng --output capture.hc22000
 ```
 
 The output is `.hc22000` with `WPA*01*` (PMKID) and `WPA*02*` (EAPOL) lines.
+
+If `--input` points inside `./sessions/<session>/`, `--output` can be omitted: the result is written to `<session>/capture.hc22000`, and `metadata.json` is updated with `converted`, `hashes_pmkid`, `hashes_eapol` and `converted_output`.
 
 Keep only authorized EAPOL pairs (via `hcxhashtool --authorized`):
 

@@ -21,6 +21,7 @@ Standard library only, Python 3.8+.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -525,6 +527,44 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
 
 # Network scanning
 
+_OUI_CACHE: Optional[Dict[str, str]] = None
+_OUI_PATH = Path(__file__).resolve().parent / "data" / "oui.csv"
+
+
+def _load_oui() -> Dict[str, str]:
+    """Load the local OUI database once and cache it."""
+    global _OUI_CACHE
+    if _OUI_CACHE is not None:
+        return _OUI_CACHE
+    vendors: Dict[str, str] = {}
+    try:
+        with _OUI_PATH.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if "," not in line:
+                    continue
+                prefix, vendor = line.split(",", 1)
+                prefix = prefix.strip().replace(":", "").upper()
+                vendor = vendor.strip()
+                if len(prefix) == 6 and vendor:
+                    vendors[prefix] = vendor
+    except OSError as exc:
+        log_warn(f"Failed to load OUI data from {_OUI_PATH}: {exc}")
+    _OUI_CACHE = vendors
+    return _OUI_CACHE
+
+
+def lookup_vendor(bssid: str) -> str:
+    """Return the vendor for a BSSID by its 24-bit OUI prefix."""
+    prefix = re.sub(r"[^0-9A-Fa-f]", "", bssid)[:6].upper()
+    if len(prefix) != 6:
+        return "unknown"
+    if int(prefix[:2], 16) & 0x02:
+        return "randomized"
+    return _load_oui().get(prefix, "unknown")
+
 
 def scan_networks(rescan: bool = True) -> List[Network]:
     """Scan via nmcli, falling back to iw scan, and return networks sorted by signal."""
@@ -577,6 +617,7 @@ def scan_networks(rescan: bool = True) -> List[Network]:
                             "channel": "?",
                             "signal": 0,
                             "security": "open",
+                            "vendor": lookup_vendor(bss_match.group(1)),
                         }
                         continue
                     if current is None:
@@ -649,6 +690,7 @@ def scan_networks(rescan: bool = True) -> List[Network]:
                 "channel": channel,
                 "signal": signal_value,
                 "security": security,
+                "vendor": lookup_vendor(bssid),
             }
         )
 
@@ -658,8 +700,8 @@ def scan_networks(rescan: bool = True) -> List[Network]:
 
 def print_network_table(networks: List[Network]) -> None:
     """Print the list of networks as a neat table."""
-    headers = ("SSID", "BSSID", "CH", "SIGNAL", "SECURITY")
-    rows: List[Tuple[str, str, str, str, str]] = []
+    headers = ("SSID", "BSSID", "CH", "SIGNAL", "SECURITY", "VENDOR")
+    rows: List[Tuple[str, str, str, str, str, str]] = []
 
     for network in networks:
         ssid = str(network["ssid"]) or "<hidden>"
@@ -672,6 +714,7 @@ def print_network_table(networks: List[Network]) -> None:
                 str(network["channel"]),
                 f"{network['signal']}%",
                 str(network["security"]) or "--",
+                str(network.get("vendor", "unknown")),
             )
         )
 
@@ -680,7 +723,7 @@ def print_network_table(networks: List[Network]) -> None:
         for index, value in enumerate(row):
             widths[index] = max(widths[index], len(value))
 
-    def format_row(row: Tuple[str, str, str, str, str]) -> str:
+    def format_row(row: Tuple[str, str, str, str, str, str]) -> str:
         return "  ".join(value.ljust(widths[index]) for index, value in enumerate(row))
 
     print("  " + format_row(headers))
@@ -1020,7 +1063,281 @@ def _pump_output(process: subprocess.Popen) -> None:
         pass
 
 
+class _TeeStream:
+    """Duplicate writes to the original stream and a session log file."""
+
+    def __init__(self, primary: object, log_handle: object) -> None:
+        self._primary = primary
+        self._log = log_handle
+        self._lock = threading.Lock()
+
+    def write(self, data: str) -> int:
+        if not isinstance(data, str):
+            data = str(data)
+        with self._lock:
+            result = self._primary.write(data)  # type: ignore[attr-defined]
+            self._log.write(data)  # type: ignore[attr-defined]
+            self._log.flush()  # type: ignore[attr-defined]
+        return result
+
+    def flush(self) -> None:
+        with self._lock:
+            self._primary.flush()  # type: ignore[attr-defined]
+            self._log.flush()  # type: ignore[attr-defined]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._primary, name)
+
+
+@contextmanager
+def _tee_output_to_file(path: Path):
+    """Append stdout/stderr output to a 0600 file without hiding the console."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    handle = os.fdopen(fd, "a", encoding="utf-8", errors="replace")
+    old_stdout = sys.stdout
+    old_stderr = sys.stderr
+    sys.stdout = _TeeStream(old_stdout, handle)
+    sys.stderr = _TeeStream(old_stderr, handle)
+    try:
+        yield
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        sys.stdout = old_stdout
+        sys.stderr = old_stderr
+        try:
+            handle.flush()
+        finally:
+            handle.close()
+
+
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def _clean_session_ssid(ssid: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", ssid or "")
+    cleaned = cleaned[:32]
+    return cleaned or "unknown-ssid"
+
+
+def _clean_session_bssid(bssid: str) -> str:
+    cleaned = re.sub(r"[^0-9A-Fa-f]", "", bssid or "").upper()
+    return cleaned or "UNKNOWNBSSID"
+
+
+def session_directory_name(
+    ssid: str, bssid: str, date: Optional[datetime] = None
+) -> str:
+    """Build <YYYY-MM-DD>_<sanitized-ssid>_<BSSID> directory name."""
+    day = (date or datetime.now()).strftime("%Y-%m-%d")
+    return f"{day}_{_clean_session_ssid(ssid)}_{_clean_session_bssid(bssid)}"
+
+
+def build_session_dir(
+    ssid: str,
+    bssid: str,
+    date: Optional[datetime] = None,
+    base_dir: Optional[Path] = None,
+) -> Path:
+    base = Path(base_dir) if base_dir is not None else Path("sessions")
+    return base / session_directory_name(ssid, bssid, date)
+
+
+def lookup_bssid_ssid(bssid: str) -> str:
+    """Try to find the SSID for a BSSID in the cached nmcli scan list."""
+    try:
+        result = run_command(
+            ["nmcli", "-t", "-f", "BSSID,SSID", "device", "wifi", "list"],
+            check=False,
+        )
+    except AuditError:
+        return ""
+    if result.returncode != 0:
+        return ""
+    target = bssid.lower()
+    for line in result.stdout.splitlines():
+        parts = split_nmcli_line(line)
+        if len(parts) < 2:
+            continue
+        if parts[0].strip().lower() == target:
+            return parts[1].strip()
+    return ""
+
+
+def _write_json_private(path: Path, data: Dict[str, object]) -> None:
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, str(path))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def write_session_metadata(
+    session_dir: Path, metadata: Dict[str, object]
+) -> None:
+    _ensure_private_dir(session_dir)
+    _write_json_private(session_dir / "metadata.json", metadata)
+
+
+def read_session_metadata(session_dir: Path) -> Optional[Dict[str, object]]:
+    meta_path = session_dir / "metadata.json"
+    try:
+        with meta_path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def update_session_metadata(
+    session_dir: Path, updates: Dict[str, object]
+) -> None:
+    meta_path = session_dir / "metadata.json"
+    if not meta_path.is_file():
+        return
+    data = read_session_metadata(session_dir)
+    if data is None:
+        log_warn(f"Failed to read session metadata: {meta_path}")
+        return
+    data.update(updates)
+    try:
+        write_session_metadata(session_dir, data)
+    except OSError as exc:
+        log_warn(f"Failed to update session metadata: {exc}")
+
+
+def find_session_dir(input_path: Path) -> Optional[Path]:
+    """Return ./sessions/<session> if input_path is inside such a session."""
+    try:
+        resolved_input = input_path.resolve()
+        sessions_root = Path("sessions").resolve()
+        relative = resolved_input.relative_to(sessions_root)
+    except (OSError, ValueError):
+        return None
+    if len(relative.parts) < 2:
+        return None
+    return sessions_root / relative.parts[0]
+
+
+def _next_session_output(session_dir: Path) -> Path:
+    candidate = session_dir / "capture.pcapng"
+    if not candidate.exists() and not candidate.is_symlink():
+        return candidate
+    index = 1
+    while True:
+        candidate = session_dir / f"capture-{index}.pcapng"
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        index += 1
+
+
+def _capture_with_session(args: argparse.Namespace) -> int:
+    started_at = datetime.now(timezone.utc)
+    raw_bssid = getattr(args, "bssid", None)
+    bssid: Optional[str] = normalize_bssid(raw_bssid) if raw_bssid else None
+    ssid = "unknown-ssid"
+    if bssid is not None:
+        found_ssid = lookup_bssid_ssid(bssid)
+        if found_ssid:
+            ssid = found_ssid
+
+    session_dir = build_session_dir(ssid, bssid or "")
+    _ensure_private_dir(session_dir.parent)
+    _ensure_private_dir(session_dir)
+
+    explicit_output = getattr(args, "output", None)
+    if explicit_output is not None:
+        output_path = Path(str(explicit_output)).expanduser()
+    else:
+        output_path = _next_session_output(session_dir)
+        args.output = str(output_path)
+
+    metadata: Dict[str, object] = {
+        "timestamp_start": started_at.isoformat(),
+        "timestamp_end": None,
+        "ssid": ssid,
+        "bssid": bssid,
+        "channel": getattr(args, "channel", None),
+        "vendor": lookup_vendor(bssid) if bssid else "unknown",
+        "interface": getattr(args, "interface", None) or "",
+        "duration_requested": getattr(args, "duration", None),
+        "output_file": str(output_path),
+        "capture_success": False,
+        "error": None,
+    }
+    success = False
+    error: Optional[str] = None
+    rc = 1
+    log_path = session_dir / "capture.log"
+    try:
+        with _tee_output_to_file(log_path):
+            try:
+                rc = _cmd_capture_impl(args)
+                if rc == 0:
+                    success = True
+                elif rc == 130:
+                    error = "Operation interrupted"
+                else:
+                    error = f"Capture exited with code {rc}"
+            except AuditError as exc:
+                error = str(exc)
+                raise
+            except KeyboardInterrupt:
+                error = "Operation interrupted"
+                raise
+            except BaseException as exc:
+                error = str(exc) or exc.__class__.__name__
+                raise
+    finally:
+        metadata["timestamp_end"] = datetime.now(timezone.utc).isoformat()
+        metadata["capture_success"] = success and error is None
+        metadata["error"] = error
+        try:
+            write_session_metadata(session_dir, metadata)
+        except OSError as exc:
+            log_warn(f"Failed to write session metadata: {exc}")
+    return rc
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
+    """Capture a WPA handshake/PMKID via hcxdumptool.
+
+    6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
+    Channels on 7+ need a band suffix (6a/36b).
+    """
+    if getattr(args, "session", False):
+        return _capture_with_session(args)
+    if getattr(args, "output", None) is None:
+        args.output = "capture.pcapng"
+    return _cmd_capture_impl(args)
+
+
+def _cmd_capture_impl(args: argparse.Namespace) -> int:
     """Capture a WPA handshake/PMKID via hcxdumptool.
 
     6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
@@ -1412,12 +1729,24 @@ def cmd_convert(args: argparse.Namespace) -> int:
     """Convert pcapng to hashcat 22000 via hcxpcapngtool."""
     hcxhashtool_path: Optional[str] = None
     input_path = Path(args.input).expanduser()
-    output_path = Path(args.output).expanduser()
 
     if not input_path.is_file():
         raise AuditError(f"Input file not found: {input_path}")
     if input_path.stat().st_size == 0:
         raise AuditError(f"Input file is empty: {input_path}")
+
+    session_dir = find_session_dir(input_path)
+    explicit_output = getattr(args, "output", None)
+    if explicit_output is not None:
+        output_path = Path(str(explicit_output)).expanduser()
+    elif session_dir is not None:
+        output_path = session_dir / "capture.hc22000"
+    else:
+        raise AuditError(
+            "Output file not specified. Use --output or convert a file from "
+            "sessions/<date>_<ssid>_<bssid>/."
+        )
+
     if not output_path.parent.exists():
         raise AuditError(f"Output directory does not exist: {output_path.parent}")
     if output_path.exists():
@@ -1511,6 +1840,17 @@ def cmd_convert(args: argparse.Namespace) -> int:
             "hcxpcapngtool report: "
             f"PMKID={tool_pmkid if tool_pmkid is not None else '?'}, "
             f"EAPOL={tool_eapol if tool_eapol is not None else '?'}"
+        )
+
+    if session_dir is not None:
+        update_session_metadata(
+            session_dir,
+            {
+                "converted": True,
+                "hashes_pmkid": pmkid_total,
+                "hashes_eapol": eapol_total,
+                "converted_output": str(output_path),
+            },
         )
 
     audit_log(
@@ -1697,8 +2037,13 @@ def build_parser() -> argparse.ArgumentParser:
              "taken from the nmcli cache; otherwise all channels are scanned)"
     )
     capture_parser.add_argument(
-        "--output", "-o", metavar="FILE", default="capture.pcapng",
-        help="output pcapng (default capture.pcapng)"
+        "--output", "-o", metavar="FILE", default=None,
+        help="output pcapng (default capture.pcapng or "
+             "sessions/<date>_<ssid>_<bssid>/capture.pcapng with --session)"
+    )
+    capture_parser.add_argument(
+        "--session", action="store_true",
+        help="create ./sessions/<date>_<ssid>_<bssid>/ with log and metadata"
     )
     capture_parser.add_argument(
         "--duration", "-d", type=positive_int, metavar="SEC", default=60,
@@ -1726,8 +2071,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="input pcapng from hcxdumptool"
     )
     convert_parser.add_argument(
-        "--output", "-o", metavar="FILE.hc22000", required=True,
-        help="output hashcat 22000 file"
+        "--output", "-o", metavar="FILE.hc22000", default=None,
+        help="output hashcat 22000 file (for sessions/* input defaults to "
+             "<session>/capture.hc22000)"
     )
     convert_parser.add_argument(
         "--authorized-only", action="store_true",

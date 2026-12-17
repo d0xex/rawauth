@@ -277,6 +277,20 @@ for SIGINT. `stdout=subprocess.PIPE`, `stderr=subprocess.STDOUT`, `text=True`
 and `bufsize=1` let a daemon thread read lines and print them with a `    | `
 prefix while the main thread keeps the deadline.
 
+With `--session`, `cmd_capture` wraps the capture in `./sessions/<YYYY-MM-DD>_<SSID>_<BSSID>/`:
+the SSID is looked up in the nmcli cache, sanitized to `[A-Za-z0-9_-]` and
+truncated to 32 characters (fallback `unknown-ssid`), and the BSSID is stored
+without colons. The directory is created with mode 0700; reusing an existing
+session directory appends to its log and overwrites metadata for the new run.
+Without an explicit `--output`, `capture.pcapng` is placed inside the session
+directory (later runs use `capture-1.pcapng`, etc. instead of overwriting).
+An explicit `--output` keeps the pcapng at that path while the session still
+receives metadata. Both log and metadata are created with mode 0600:
+`capture.log` tees stdout/stderr via a stdlib stream wrapper, and
+`metadata.json` records `timestamp_start`, `timestamp_end`, `ssid`, `bssid`,
+`channel`, `vendor`, `interface`, `duration_requested`, `output_file`,
+`capture_success` and `error` even when the capture fails or is interrupted.
+
 Termination paths:
 
 - The deadline is computed with `time.monotonic()` and checked every 0.5 s.
@@ -342,6 +356,12 @@ produced file. The filtered result replaces the output only when hcxhashtool
 succeeds and the result is non-empty; otherwise a warning is printed and the
 unfiltered file is kept. If hcxhashtool is not installed, the flag is skipped
 with a warning.
+
+If the input file lies inside `./sessions/<session>/`, `--output` is optional
+and defaults to `<session>/capture.hc22000`. After a successful conversion,
+rawauth updates the existing `<session>/metadata.json` with `converted`,
+`hashes_pmkid`, `hashes_eapol` and `converted_output`. Without a session
+metadata file, conversion behavior is unchanged.
 
 `-m 22000` accepts both prefixes in one file, so a single wordlist run covers
 PMKID and EAPOL entries. Each wordlist line is tried as a passphrase; the mode
