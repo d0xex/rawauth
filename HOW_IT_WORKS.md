@@ -376,7 +376,24 @@ PMKID and EAPOL entries. Each wordlist line is tried as a passphrase; the mode
 derives PMK and PTK and compares the MIC or PMKID. A PMKID entry is cheaper per
 candidate because it skips the PTK step.
 
-## 7. Local e2e test with mac80211_hwsim
+## 7. Session report export
+
+`cmd_report` accepts a single session directory, a file inside a session
+directory, or a sessions root, and discovers the included session directories.
+For each point it reads `metadata.json` when present (falling back to the
+`<date>_<ssid>_<bssid>` directory name), lists `capture*.pcapng` files with
+sizes, and counts `WPA*01*`/`WPA*02*` lines in `*.hc22000` files via
+`count_hashes_in_file`. When hash files are absent, hash totals fall back to
+`hashes_pmkid`/`hashes_eapol` from metadata.
+
+The report aggregates total points, capture successes/failures, unique BSSIDs,
+converted points and PMKID/EAPOL totals. Markdown (`--format markdown`, default)
+prints a summary table plus details per point; JSON (`--format json`) emits the
+same data as one object. `--output FILE` writes the report atomically with mode
+0600; otherwise it goes to stdout. `report` runs without root and without
+`check_prerequisites`, because it only reads local artifacts.
+
+## 8. Local e2e test with mac80211_hwsim
 
 `mac80211_hwsim` creates virtual radios inside the kernel. No physical adapter
 is opened, so a laptop's Intel or MediaTek device is not touched. The test
@@ -437,7 +454,7 @@ Cleanup runs from a trap on EXIT, INT and TERM:
   hostapd.log, wpa.log, capture.log, test.pcapng or test.hc22000 is non-empty.
 - The full log is written to `/tmp/rawauth-e2e.log`.
 
-## 8. Operational constraints and failure modes
+## 9. Operational constraints and failure modes
 
 | Condition | Behavior |
 | --- | --- |

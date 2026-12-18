@@ -49,6 +49,25 @@ REQUIRED_TOOLS: Tuple[Tuple[str, str], ...] = (
     ("hcxpcapngtool", "hcxtools"),
 )
 
+# Drivers verified for monitor mode/injection, and drivers known to lack it.
+_SUPPORTED_DRIVERS = {"mt76x2u", "mt76x0u", "ath9k_htc"}
+_KNOWN_INCOMPATIBLE_DRIVERS = {
+    "iwlwifi",
+    "brcmfmac",
+    "ath10k",
+    "ath10k_pci",
+    "ath11k",
+    "ath11k_pci",
+    "ath12k",
+    "rtl8xxxu",
+    "rtw88",
+    "rtw89",
+    "mt7921u",
+    "mt7921e",
+    "mt7925u",
+    "mt7925e",
+}
+
 BSSID_RE = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
 PCI_SLOT_RE = re.compile(
     r"^(?:[0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-9a-fA-F]$"
@@ -539,6 +558,32 @@ def get_adapter_info(iface: str) -> Dict[str, str]:
     if "usb" in device_dir.parts:
         info["bus"] = "USB (model not detected)"
     return info
+
+
+def check_adapter_compatibility(iface: str) -> None:
+    """Warn or fail depending on whether the adapter driver is known to work."""
+    info = get_adapter_info(iface)
+    driver = info.get("driver") or "unknown"
+    model = info.get("model") or "unknown model"
+
+    if driver in _SUPPORTED_DRIVERS:
+        log_ok(
+            f"Adapter {model} ({driver}) is in the verified compatibility list."
+        )
+        return
+
+    if driver in _KNOWN_INCOMPATIBLE_DRIVERS:
+        raise AuditError(
+            f"Adapter {model} uses driver '{driver}', which is known to be "
+            "incompatible with monitor mode/injection. See the Adapter table "
+            "in README.md for supported chipsets. Use --force only if you "
+            "know what you are doing."
+        )
+
+    log_warn(
+        f"adapter driver '{driver}' is not in the list of verified adapters; "
+        "monitor mode/injection may not work"
+    )
 
 
 # Network scanning
@@ -1616,12 +1661,29 @@ def _capture_with_session(args: argparse.Namespace) -> int:
     return rc
 
 
+def _check_capture_adapter(args: argparse.Namespace, iface: str) -> None:
+    """Run the adapter compatibility check with --force handling."""
+    try:
+        check_adapter_compatibility(iface)
+    except AuditError as exc:
+        if getattr(args, "force", False):
+            log_warn(
+                f"proceeding despite incompatible adapter due to --force: {exc}"
+            )
+            return
+        raise
+
+
 def cmd_capture(args: argparse.Namespace) -> int:
     """Capture a WPA handshake/PMKID via hcxdumptool.
 
     6.3.x uses --filterlist_ap/--filtermode=2; 7+ uses --bpfc/--bpf.
     Channels on 7+ need a band suffix (6a/36b).
     """
+    iface = getattr(args, "interface", None)
+    if iface is not None and not getattr(args, "skip_adapter_check", False):
+        _check_capture_adapter(args, iface)
+        setattr(args, "_rawauth_adapter_checked", True)
     if not getattr(args, "dry_run", False):
         try:
             recover_runtime_state()
@@ -1657,6 +1719,10 @@ def _cmd_capture_impl(args: argparse.Namespace) -> int:
     iface = pick_interface(args.interface)
     if not is_wireless_interface(iface):
         raise AuditError(f"Interface {iface} is not a Wi-Fi interface.")
+    if (not getattr(args, "skip_adapter_check", False)
+            and not getattr(args, "_rawauth_adapter_checked", False)):
+        _check_capture_adapter(args, iface)
+        setattr(args, "_rawauth_adapter_checked", True)
     setattr(args, "_rawauth_interface", iface)
 
     mac_state_dir = _RUNTIME_DIR
@@ -2220,6 +2286,630 @@ def cmd_convert(args: argparse.Namespace) -> int:
     return 0
 
 
+# Session report export
+
+
+def _write_text_private(path: Path, text: str) -> None:
+    """Write text atomically with mode 0600."""
+    if path.exists() and path.is_dir():
+        raise AuditError(f"Report output is a directory: {path}")
+    if not path.parent.exists():
+        raise AuditError(f"Report output directory does not exist: {path.parent}")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent)
+    )
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, str(path))
+    except BaseException as exc:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        if isinstance(exc, OSError):
+            raise AuditError(f"Cannot write report {path}: {exc}") from exc
+        raise
+
+
+def _session_has_content(directory: Path) -> bool:
+    if (directory / "metadata.json").is_file():
+        return True
+    if (directory / "capture.log").is_file():
+        return True
+    if any(directory.glob("capture*.pcapng")):
+        return True
+    if any(directory.glob("*.hc22000")):
+        return True
+    return False
+
+
+def _session_sort_key(directory: Path) -> Tuple[str, str]:
+    metadata = read_session_metadata(directory) or {}
+    started = metadata.get("timestamp_start")
+    return (str(started) if started else "", directory.name)
+
+
+def _discover_session_dirs(path: Path) -> List[Path]:
+    """Resolve a session directory, a session file, or a sessions root."""
+    if not path.exists():
+        raise AuditError(f"Report path not found: {path}")
+    if path.is_file():
+        directory = path.parent
+        if not _session_has_content(directory):
+            raise AuditError(f"Not a session directory: {directory}")
+        return [directory]
+    if not path.is_dir():
+        raise AuditError(f"Report path is not a directory: {path}")
+    if _session_has_content(path):
+        return [path]
+
+    found = set()
+    for pattern in ("metadata.json", "capture.log", "capture*.pcapng", "*.hc22000"):
+        for entry in path.rglob(pattern):
+            if entry.parent == path or not entry.is_file():
+                continue
+            found.add(entry.parent)
+    if not found:
+        raise AuditError(f"No sessions found in: {path}")
+    return sorted(found, key=_session_sort_key)
+
+
+def _fallback_session_target(session_dir: Path) -> Tuple[str, str]:
+    match = re.match(
+        r"^\d{4}-\d{2}-\d{2}_(.*)_([0-9A-Fa-f]{12})$", session_dir.name
+    )
+    if not match:
+        return "unknown-ssid", ""
+    raw_bssid = match.group(2).upper()
+    bssid = ":".join(
+        raw_bssid[index:index + 2] for index in range(0, len(raw_bssid), 2)
+    )
+    return match.group(1) or "unknown-ssid", bssid
+
+
+def _nonnegative_int(value: object) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _build_report_point(session_dir: Path) -> Dict[str, object]:
+    metadata = read_session_metadata(session_dir)
+    present = metadata is not None
+    meta = metadata or {}
+    fallback_ssid, fallback_bssid = _fallback_session_target(session_dir)
+
+    capture_files: List[Dict[str, object]] = []
+    for path in sorted(session_dir.glob("capture*.pcapng")):
+        if path.is_file() and not path.is_symlink():
+            capture_files.append(
+                {
+                    "name": path.name,
+                    "path": str(path),
+                    "size": path.stat().st_size,
+                }
+            )
+
+    hash_files: List[Dict[str, object]] = []
+    for path in sorted(session_dir.glob("*.hc22000")):
+        if path.is_file() and not path.is_symlink():
+            pmkid, eapol = count_hashes_in_file(path)
+            hash_files.append(
+                {
+                    "name": path.name,
+                    "path": str(path),
+                    "size": path.stat().st_size,
+                    "hashes_pmkid": pmkid,
+                    "hashes_eapol": eapol,
+                    "hashes_total": pmkid + eapol,
+                }
+            )
+
+    if hash_files:
+        hashes_pmkid = sum(int(item["hashes_pmkid"]) for item in hash_files)
+        hashes_eapol = sum(int(item["hashes_eapol"]) for item in hash_files)
+    else:
+        hashes_pmkid = _nonnegative_int(meta.get("hashes_pmkid"))
+        hashes_eapol = _nonnegative_int(meta.get("hashes_eapol"))
+
+    return {
+        "session": session_dir.name,
+        "path": str(session_dir),
+        "ssid": meta.get("ssid") or fallback_ssid,
+        "bssid": meta.get("bssid") or fallback_bssid,
+        "vendor": meta.get("vendor") or "unknown",
+        "channel": meta.get("channel"),
+        "interface": meta.get("interface") or "",
+        "timestamp_start": meta.get("timestamp_start"),
+        "timestamp_end": meta.get("timestamp_end"),
+        "duration_requested": meta.get("duration_requested"),
+        "capture_success": bool(meta.get("capture_success", False)),
+        "error": meta.get("error"),
+        "converted": bool(meta.get("converted", False)) or bool(hash_files),
+        "hashes_pmkid": hashes_pmkid,
+        "hashes_eapol": hashes_eapol,
+        "hashes_total": hashes_pmkid + hashes_eapol,
+        "output_file": meta.get("output_file"),
+        "converted_output": meta.get("converted_output"),
+        "metadata_present": present,
+        "capture_files": capture_files,
+        "hash_files": hash_files,
+    }
+
+
+def build_session_report(
+    source: Path, session_dirs: Sequence[Path]
+) -> Dict[str, object]:
+    points = [_build_report_point(directory) for directory in session_dirs]
+    success = sum(1 for point in points if point["capture_success"])
+    converted = sum(1 for point in points if point["converted"])
+    total_pmkid = sum(int(point["hashes_pmkid"]) for point in points)
+    total_eapol = sum(int(point["hashes_eapol"]) for point in points)
+    unique_bssids = {
+        str(point["bssid"]).lower()
+        for point in points
+        if point.get("bssid")
+    }
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "source": str(source),
+        "total_points": len(points),
+        "unique_bssids": len(unique_bssids),
+        "capture_success": success,
+        "capture_failed": len(points) - success,
+        "converted": converted,
+        "total_hashes_pmkid": total_pmkid,
+        "total_hashes_eapol": total_eapol,
+        "total_hashes": total_pmkid + total_eapol,
+        "points": points,
+    }
+
+
+def _md_text(value: object, default: str = "—") -> str:
+    if value is None or value == "":
+        return default
+    return (
+        str(value)
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _md_code(value: object) -> str:
+    return _md_text(value).replace("`", "'")
+
+
+def _md_cell(value: object, default: str = "—") -> str:
+    return _md_text(value, default).replace("|", "\\|")
+
+
+def format_session_report_markdown(report: Dict[str, object]) -> str:
+    lines = [
+        "# rawauth session report",
+        "",
+        f"- Source: `{_md_code(report['source'])}`",
+        f"- Generated: {_md_text(report['generated_at'])}",
+        (
+            f"- Audited points: {report['total_points']} "
+            f"(capture success: {report['capture_success']}, "
+            f"failed: {report['capture_failed']})"
+        ),
+        f"- Unique BSSIDs: {report['unique_bssids']}",
+        f"- Converted: {report['converted']}",
+        (
+            f"- Hashes: PMKID={report['total_hashes_pmkid']}, "
+            f"EAPOL={report['total_hashes_eapol']}, "
+            f"total={report['total_hashes']}"
+        ),
+        "",
+        "## Points",
+        "",
+        "| SSID | BSSID | Vendor | Channel | Interface | Capture | PMKID | EAPOL | Total |",
+        "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for point in report["points"]:
+        capture = "OK" if point["capture_success"] else "FAILED"
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    _md_cell(point["ssid"]),
+                    _md_cell(point["bssid"]),
+                    _md_cell(point["vendor"]),
+                    _md_cell(point["channel"]),
+                    _md_cell(point["interface"]),
+                    capture,
+                    str(point["hashes_pmkid"]),
+                    str(point["hashes_eapol"]),
+                    str(point["hashes_total"]),
+                ]
+            )
+            + " |"
+        )
+
+    lines.extend(["", "## Details", ""])
+    for point in report["points"]:
+        lines.append(
+            f"### {_md_text(point['ssid'])} ({_md_text(point['bssid'])})"
+        )
+        lines.append("")
+        lines.append(f"- Session: `{_md_code(point['session'])}`")
+        lines.append(
+            f"- Vendor: {_md_text(point['vendor'])}; "
+            f"channel: {_md_cell(point['channel'])}; "
+            f"interface: {_md_text(point['interface'])}"
+        )
+        lines.append(
+            f"- Started: {_md_text(point['timestamp_start'])}; "
+            f"ended: {_md_text(point['timestamp_end'])}; "
+            f"duration requested: {_md_cell(point['duration_requested'])} s"
+        )
+        if point["capture_success"]:
+            lines.append("- Capture: OK")
+        else:
+            lines.append(
+                f"- Capture: FAILED ({_md_text(point['error'], 'unknown error')})"
+            )
+        lines.append(
+            f"- Converted: {'yes' if point['converted'] else 'no'}; "
+            f"hashes: PMKID={point['hashes_pmkid']}, "
+            f"EAPOL={point['hashes_eapol']}, total={point['hashes_total']}"
+        )
+        if point["converted_output"]:
+            lines.append(
+                f"- Converted output: `{_md_code(point['converted_output'])}`"
+            )
+        capture_files = point["capture_files"]
+        if capture_files:
+            lines.append(
+                "- Capture files: "
+                + ", ".join(
+                    f"`{_md_code(item['name'])}` ({item['size']} bytes)"
+                    for item in capture_files
+                )
+            )
+        else:
+            lines.append("- Capture files: —")
+        hash_files = point["hash_files"]
+        if hash_files:
+            lines.append(
+                "- Hash files: "
+                + ", ".join(
+                    f"`{_md_code(item['name'])}` "
+                    f"(PMKID={item['hashes_pmkid']}, "
+                    f"EAPOL={item['hashes_eapol']}, "
+                    f"total={item['hashes_total']})"
+                    for item in hash_files
+                )
+            )
+        else:
+            lines.append("- Hash files: —")
+        if not point["metadata_present"]:
+            lines.append("- Metadata: missing (target parsed from directory name)")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Export a readable report for a session or a sessions root."""
+    source = Path(args.path).expanduser()
+    session_dirs = _discover_session_dirs(source)
+    report = build_session_report(source, session_dirs)
+    report_format = getattr(args, "format", "markdown") or "markdown"
+    if report_format == "json":
+        text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    elif report_format in ("markdown", "md"):
+        text = format_session_report_markdown(report)
+    else:
+        raise AuditError(f"Unsupported report format: {report_format}")
+
+    output = getattr(args, "output", None)
+    if output:
+        output_path = Path(str(output)).expanduser()
+        _write_text_private(output_path, text)
+        log_ok(f"Report written: {output_path}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+# Sessions management: list / prune
+
+
+def _parse_session_timestamp(value: object) -> Optional[datetime]:
+    """Parse an ISO 8601 timestamp into a timezone-aware UTC datetime."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _fallback_session_date(session_dir: Path) -> Optional[datetime]:
+    """Parse the YYYY-MM-DD prefix of a session directory name as UTC midnight."""
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})_", session_dir.name)
+    if not match:
+        return None
+    try:
+        day = datetime.strptime(match.group(1), "%Y-%m-%d")
+    except ValueError:
+        return None
+    return day.replace(tzinfo=timezone.utc)
+
+
+def _resolve_session_started(session_dir: Path) -> Optional[datetime]:
+    """Return session start time from metadata, falling back to directory name."""
+    metadata = read_session_metadata(session_dir)
+    if metadata is not None:
+        started = _parse_session_timestamp(metadata.get("timestamp_start"))
+        if started is not None:
+            return started
+    return _fallback_session_date(session_dir)
+
+
+def _session_size_bytes(directory: Path) -> int:
+    """Recursively sum file sizes inside a directory, ignoring symlinks."""
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(str(directory), followlinks=False):
+            for name in files:
+                entry = Path(root) / name
+                try:
+                    if entry.is_symlink():
+                        continue
+                    total += entry.stat().st_size
+                except OSError:
+                    continue
+    except OSError:
+        return total
+    return total
+
+
+def _format_size_bytes(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if value < 1024 or unit == "GiB":
+            if unit == "B":
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{int(size)} B"
+
+
+def _print_sessions_table(
+    headers: Sequence[str], rows: Sequence[Sequence[str]]
+) -> None:
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, value in enumerate(row):
+            widths[index] = max(widths[index], len(value))
+
+    def format_row(row: Sequence[str]) -> str:
+        return "  ".join(
+            value.ljust(widths[index]) for index, value in enumerate(row)
+        )
+
+    print("  " + format_row(headers))
+    print("  " + "  ".join("-" * width for width in widths))
+    for row in rows:
+        print("  " + format_row(row))
+
+
+def _collect_session_dirs(root: Path) -> List[Path]:
+    if not root.exists():
+        raise AuditError(f"Sessions path not found: {root}")
+    if not root.is_dir():
+        raise AuditError(f"Sessions path is not a directory: {root}")
+    try:
+        return _discover_session_dirs(root)
+    except AuditError as exc:
+        if str(exc).startswith("No sessions found in:"):
+            return []
+        raise
+
+
+def _path_is_inside_root(directory: Path, root_resolved: Path) -> bool:
+    try:
+        resolved = directory.resolve()
+        resolved.relative_to(root_resolved)
+    except (OSError, ValueError):
+        return False
+    return resolved != root_resolved
+
+
+def cmd_sessions_list(args: argparse.Namespace) -> int:
+    """Show a table of stored sessions without modifying anything."""
+    root = Path(str(getattr(args, "path", "sessions"))).expanduser()
+    session_dirs = _collect_session_dirs(root)
+    now = datetime.now(timezone.utc)
+    rows: List[Tuple[str, str, str, str, str, str, str]] = []
+    for directory in session_dirs:
+        metadata = read_session_metadata(directory)
+        meta = metadata or {}
+        fallback_ssid, fallback_bssid = _fallback_session_target(directory)
+        started = _resolve_session_started(directory)
+        date_text = started.strftime("%Y-%m-%d %H:%M") if started else "?"
+        ssid = str(meta.get("ssid") or fallback_ssid)
+        bssid = str(meta.get("bssid") or fallback_bssid or "?")
+        if metadata is None:
+            status = "unknown"
+        elif bool(meta.get("capture_success", False)):
+            status = "OK"
+        else:
+            status = "FAILED"
+        size = _session_size_bytes(directory)
+        age_text = (
+            f"{(now - started).total_seconds() / 86400:.1f}"
+            if started is not None
+            else "?"
+        )
+        rows.append(
+            (
+                str(directory),
+                date_text,
+                ssid,
+                bssid,
+                status,
+                _format_size_bytes(size),
+                age_text,
+            )
+        )
+
+    headers = ("DIRECTORY", "DATE", "SSID", "BSSID", "STATUS", "SIZE", "AGE(d)")
+    _print_sessions_table(headers, rows)
+    log_ok(f"Sessions found: {len(rows)}")
+    return 0
+
+
+def cmd_sessions_prune(args: argparse.Namespace) -> int:
+    """Delete sessions older than a threshold with strict safety checks."""
+    root = Path(str(getattr(args, "path", "sessions"))).expanduser()
+    older_than_value = getattr(args, "older_than", None)
+    if isinstance(older_than_value, str):
+        older_than_days = parse_older_than(older_than_value)
+    else:
+        older_than_days = int(older_than_value)
+        if older_than_days <= 0:
+            raise AuditError("--older-than value must be greater than zero")
+    dry_run = bool(getattr(args, "dry_run", False))
+    assume_yes = bool(getattr(args, "yes", False))
+
+    session_dirs = _collect_session_dirs(root)
+    root_resolved = root.resolve()
+    now = datetime.now(timezone.utc)
+    candidates: List[Dict[str, object]] = []
+
+    for directory in session_dirs:
+        started = _resolve_session_started(directory)
+        if started is None:
+            log_warn(
+                f"Skipping session with unparseable or missing date: {directory}"
+            )
+            continue
+        age_days = (now - started).total_seconds() / 86400
+        if age_days <= older_than_days:
+            continue
+        if not _session_has_content(directory):
+            log_warn(f"Skipping non-session directory: {directory}")
+            continue
+        if not _path_is_inside_root(directory, root_resolved):
+            log_warn(
+                f"Skipping session outside sessions root: {directory}"
+            )
+            continue
+        candidates.append(
+            {
+                "dir": directory,
+                "started": started,
+                "age_days": age_days,
+                "size": _session_size_bytes(directory),
+            }
+        )
+
+    if not candidates:
+        log_ok(
+            f"No sessions older than {older_than_days}d in: {root}"
+        )
+        return 0
+
+    rows = [
+        (
+            str(item["dir"]),
+            item["started"].strftime("%Y-%m-%d %H:%M UTC"),
+            f"{item['age_days']:.1f}",
+            _format_size_bytes(int(item["size"])),
+        )
+        for item in candidates
+    ]
+    _print_sessions_table(("PATH", "DATE", "AGE(d)", "SIZE"), rows)
+
+    if dry_run:
+        log_info(
+            f"Dry run: {len(candidates)} session(s) would be deleted "
+            f"(older than {older_than_days}d); nothing removed."
+        )
+        return 0
+
+    if not assume_yes:
+        if not _stdin_is_interactive():
+            raise AuditError(
+                "Refusing to delete sessions non-interactively: "
+                "use --yes for non-interactive confirmation"
+            )
+        try:
+            answer = input(
+                f"Delete {len(candidates)} session(s) older than "
+                f"{older_than_days}d? Type 'yes' to confirm: "
+            )
+        except EOFError as exc:
+            raise AuditError(
+                "Refusing to delete sessions without confirmation: "
+                "use --yes for non-interactive confirmation"
+            ) from exc
+        if answer.strip().lower() not in ("yes", "y"):
+            log_info("Prune cancelled; no sessions deleted.")
+            return 0
+
+    deleted = 0
+    for item in candidates:
+        directory = item["dir"]
+        age_days = float(item["age_days"])
+        if not _path_is_inside_root(directory, root_resolved):
+            log_warn(f"Skipping session outside sessions root: {directory}")
+            continue
+        if not _session_has_content(directory):
+            log_warn(f"Skipping non-session directory: {directory}")
+            continue
+        if directory.is_symlink():
+            log_warn(f"Skipping symlink session path: {directory}")
+            continue
+        try:
+            shutil.rmtree(str(directory))
+        except OSError as exc:
+            log_error(f"Failed to delete session {directory}: {exc}")
+            continue
+        audit_log(
+            "session_prune",
+            session=directory.name,
+            path=str(directory),
+            age_days=round(age_days, 2),
+            reason="prune",
+        )
+        log_ok(f"Deleted session: {directory}")
+        deleted += 1
+    log_ok(f"Sessions deleted: {deleted}")
+    return 0
+
+
+def _stdin_is_interactive() -> bool:
+    try:
+        return bool(sys.stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 # Subcommands: info / scan / ip
 
 
@@ -2345,6 +3035,18 @@ def positive_int(value: str) -> int:
     return number
 
 
+def parse_older_than(value: str) -> int:
+    """Parse an --older-than value in days, e.g. 30d, into an int."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d+d", value):
+        raise argparse.ArgumentTypeError(
+            f"expected <days>d, for example 30d, got {value!r}"
+        )
+    days = int(value[:-1])
+    if days <= 0:
+        raise argparse.ArgumentTypeError("value must be greater than zero")
+    return days
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Create the argparse parser with all subcommands."""
     parser = argparse.ArgumentParser(
@@ -2421,6 +3123,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--random-mac", action="store_true",
         help="randomize interface MAC before capture and restore after"
     )
+    capture_parser.add_argument(
+        "--force", action="store_true",
+        help="proceed despite a known incompatible adapter driver (logs a warning)"
+    )
+    capture_parser.add_argument(
+        "--skip-adapter-check", action="store_true",
+        help="skip the adapter driver compatibility check entirely"
+    )
     capture_parser.set_defaults(func=cmd_capture)
 
     convert_parser = subparsers.add_parser(
@@ -2442,6 +3152,60 @@ def build_parser() -> argparse.ArgumentParser:
     )
     convert_parser.set_defaults(func=cmd_convert)
 
+    report_parser = subparsers.add_parser(
+        "report", help="export a readable report for audited session points"
+    )
+    report_parser.add_argument(
+        "path", nargs="?", default="sessions", metavar="PATH",
+        help="session directory or sessions root (default: sessions)"
+    )
+    report_parser.add_argument(
+        "--format", "-f", choices=("markdown", "json"), default="markdown",
+        help="report format: markdown (default) or json"
+    )
+    report_parser.add_argument(
+        "--output", "-o", metavar="FILE", default=None,
+        help="write report to FILE instead of stdout"
+    )
+    report_parser.set_defaults(func=cmd_report)
+
+    sessions_parser = subparsers.add_parser(
+        "sessions", help="list and prune stored audit sessions"
+    )
+    sessions_subparsers = sessions_parser.add_subparsers(
+        dest="sessions_command", required=True
+    )
+
+    sessions_list_parser = sessions_subparsers.add_parser(
+        "list", help="show stored sessions with size and age"
+    )
+    sessions_list_parser.add_argument(
+        "path", nargs="?", default="sessions", metavar="PATH",
+        help="sessions root (default: sessions)"
+    )
+    sessions_list_parser.set_defaults(func=cmd_sessions_list)
+
+    sessions_prune_parser = sessions_subparsers.add_parser(
+        "prune", help="delete stored sessions older than --older-than"
+    )
+    sessions_prune_parser.add_argument(
+        "path", nargs="?", default="sessions", metavar="PATH",
+        help="sessions root (default: sessions)"
+    )
+    sessions_prune_parser.add_argument(
+        "--older-than", required=True, type=parse_older_than, metavar="ND",
+        help="minimum session age in days, e.g. 30d"
+    )
+    sessions_prune_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="show sessions that would be deleted without deleting anything"
+    )
+    sessions_prune_parser.add_argument(
+        "--yes", action="store_true",
+        help="confirm deletion without an interactive prompt"
+    )
+    sessions_prune_parser.set_defaults(func=cmd_sessions_prune)
+
     return parser
 
 
@@ -2455,8 +3219,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        require_root()
-        if getattr(args, "command", None) != "recover":
+        command = getattr(args, "command", None)
+        if command not in ("report", "sessions"):
+            require_root()
+        if command not in ("recover", "report", "sessions"):
             check_prerequisites()
         return int(args.func(args))
     except AuditError as exc:

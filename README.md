@@ -2,7 +2,7 @@ English | [Русский](README.ru.md)
 
 # rawauth
 
-Wrapper around system utilities for Wi-Fi auditing: adapters, scanning, IP, handshake/PMKID capture and conversion to hashcat 22000.
+Wrapper around system utilities for Wi-Fi auditing: adapters, scanning, IP, handshake/PMKID capture, conversion to hashcat 22000 and session reports.
 
 ## Legal notice
 
@@ -58,6 +58,8 @@ sudo python3 main.py info
 | Atheros AR9271 | ath9k_htc | TP-Link TL-WN722N v1 |
 
 Not suitable: Intel, Broadcom, Qualcomm, MT7921U.
+
+Before capture the adapter driver is checked: verified drivers pass, known-incompatible drivers (for example `iwlwifi`, `brcmfmac`, `ath10k`, `ath11k`, `ath12k`, `rtw88`, `rtw89`, `mt7921u`) abort with an error. `--force` logs a warning and proceeds anyway; unknown drivers only warn; `--skip-adapter-check` disables the check entirely.
 
 ## Commands
 
@@ -142,6 +144,26 @@ sudo rawauth recover
 ```
 
 Restores the original interface MAC and starts NetworkManager/wpa_supplicant with retries after a crash, OOM kill, `kill -9` or another interrupted capture. The recovery state is stored in `/run/rawauth/` (0600). The same stale-state recovery runs automatically at the start of `capture`, `scan`, `info` and `ip`.
+
+### report
+
+```bash
+rawauth report ./sessions/2026-12-17_My_AP_AABBCCDDEEFF/
+rawauth report ./sessions/ --format json --output report.json
+```
+
+Builds a readable summary (Markdown by default, JSON with `--format json`) for all audited points in a session directory or in all sessions under a sessions root. Each point includes SSID/BSSID, vendor, channel, interface, timestamps, capture status and error, converted output, capture files and PMKID/EAPOL hash counts from `.hc22000` files. Without `--output` the report is printed to stdout; with `--output FILE` it is written atomically with mode 0600. `report` does not require root or the audit utilities.
+
+### sessions
+
+```bash
+rawauth sessions list
+rawauth sessions prune --older-than 30d --dry-run
+rawauth sessions prune --older-than 30d
+rawauth sessions prune --older-than 30d --yes
+```
+
+`list` shows stored sessions with directory, date, SSID, BSSID, capture status, size on disk and age in days. `prune --older-than <N>d` deletes only valid sessions older than the threshold (by `timestamp_start` from `metadata.json`, falling back to the `YYYY-MM-DD` date in the directory name). Without `--yes` it prints candidates and asks for interactive `yes`/`y` confirmation; when stdin is not a terminal it fails with a message to use `--yes`. `--dry-run` only shows what would be deleted. Junk directories, symlinks, paths outside the sessions root and sessions with an unparseable date are skipped with a warning. `sessions` does not require root or the audit utilities, and every deletion is recorded via the audit log.
 
 ## Brute
 
